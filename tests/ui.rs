@@ -20,6 +20,20 @@ pub mod fails {
     }
 }
 
+// The new count/negative specifiers on the build-script path: the undefined name is
+// the *only* error (E0425), and it is specifically not an E0308. All checked at build
+// time, so this compiling at all means the build helper verified them.
+#[subcrate(
+    should_error = "cannot find value",
+    error_count = 1,
+    should_not_error = "E0308"
+)]
+pub mod fails_with_exactly_one_error {
+    pub fn broken() -> u32 {
+        does_not_exist
+    }
+}
+
 // A warning test: this subcrate *does* compile (and is bound as a real crate, so
 // `warns::value()` is callable below), but it must emit the unused-variable
 // warning, which underlines `unused`. The asserted warning is not forwarded as a

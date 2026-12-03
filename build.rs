@@ -4389,13 +4389,7 @@ fn run_compile_job(job: &CompileJob) -> Result<Option<String>, String> {
 fn run_ui_check(job: &CompileJob, success: bool, stderr: &[u8]) -> Result<Option<String>, String> {
     let stderr = String::from_utf8_lossy(stderr);
     let diags = parse_rustc_json(&stderr);
-    let problems = check_ui(
-        success,
-        &diags,
-        &job.ui.should_errors,
-        &job.ui.should_warns,
-        &job.ui.should_spanned,
-    );
+    let problems = check_ui(success, &diags, &job.ui);
 
     if problems.is_empty() {
         job.write_stamp()?;
@@ -4426,12 +4420,10 @@ fn run_ui_check(job: &CompileJob, success: bool, stderr: &[u8]) -> Result<Option
 pub(crate) fn ui_check_from_json(
     success: bool,
     stderr: &str,
-    should_errors: &[Option<String>],
-    should_warns: &[Option<String>],
-    should_spanned: &[String],
+    expect: &UiExpectations,
 ) -> Result<(), String> {
     let diags = parse_rustc_json(stderr);
-    let problems = check_ui(success, &diags, should_errors, should_warns, should_spanned);
+    let problems = check_ui(success, &diags, expect);
     if problems.is_empty() {
         return Ok(());
     }
@@ -4462,19 +4454,15 @@ struct UiDiagnostics {
 /// Checks the compile's `success` and parsed `diags` against the expectations,
 /// returning the unmet ones (empty = the UI test passed).
 ///
-/// Every expectation must hold (they are ANDed): each `should_error`/`should_warn`
-/// substring must appear in some error/warning diagnostic, and each `should_spanned`
-/// must match some underlined span. A substring may match any single diagnostic;
-/// different substrings need not match the same one.
-fn check_ui(
-    success: bool,
-    diags: &UiDiagnostics,
-    should_errors: &[Option<String>],
-    should_warns: &[Option<String>],
-    should_spanned: &[String],
-) -> Vec<String> {
+/// Every expectation must hold (they are ANDed): each positive `should_error` /
+/// `should_warn` substring must appear in some error / warning diagnostic, each
+/// `should_spanned` must match some underlined span, each `should_not_*` must match
+/// *nothing*, and `error_count` / `warn_count` must equal the number of real error /
+/// warning diagnostics. A substring may match any single diagnostic; different
+/// substrings need not match the same one.
+fn check_ui(success: bool, diags: &UiDiagnostics, expect: &UiExpectations) -> Vec<String> {
     let mut problems = Vec::new();
-    let expects_error = !should_errors.is_empty();
+    let expects_error = expect.expects_error();
 
     // If the compile went the wrong way, that is the whole story: the message
     // substring and span checks below would only add misleading noise (an
@@ -4486,11 +4474,7 @@ fn check_ui(
         ];
     }
     if !expects_error && !success {
-        return vec![
-            "expected the subcrate to compile (only `should_warn`/`should_spanned` were given), \
-             but it failed to compile"
-                .to_string(),
-        ];
+        return vec!["expected the subcrate to compile, but it failed to compile".to_string()];
     }
 
     // A bare `should_error` (`None`) is satisfied by the failure already checked
@@ -4498,7 +4482,7 @@ fn check_ui(
     // matched with whitespace collapsed on both sides (see [`collapse_whitespace`]),
     // so a one-line expectation still matches a message `rustc` hard-wrapped across
     // lines; the author's original spelling is kept for the report.
-    for want in should_errors.iter().flatten() {
+    for want in expect.should_errors.iter().flatten() {
         let needle = collapse_whitespace(want);
         if !diags
             .errors
@@ -4508,7 +4492,7 @@ fn check_ui(
             problems.push(format!("no error diagnostic contained `{}`", want));
         }
     }
-    for want in should_warns {
+    for want in &expect.should_warns {
         match want {
             Some(want) => {
                 let needle = collapse_whitespace(want);
@@ -4529,7 +4513,7 @@ fn check_ui(
             }
         }
     }
-    for want in should_spanned {
+    for want in &expect.should_spanned {
         let norm = normalize_spanned(want);
         if !diags
             .highlights
@@ -4539,6 +4523,71 @@ fn check_ui(
             problems.push(format!("no diagnostic underlined code equal to `{}`", want));
         }
     }
+
+    // The negatives: each must match *nothing*. `should_not_error`/`should_not_warn`
+    // use the same whitespace-collapsed substring test as their positives;
+    // `should_not_spanned` the same whitespace-removed span test.
+    for forbid in &expect.should_not_errors {
+        let needle = collapse_whitespace(forbid);
+        if diags
+            .errors
+            .iter()
+            .any(|r| collapse_whitespace(r).contains(&needle))
+        {
+            problems.push(format!(
+                "an error diagnostic contained `{}`, which `should_not_error` forbids",
+                forbid
+            ));
+        }
+    }
+    for forbid in &expect.should_not_warns {
+        let needle = collapse_whitespace(forbid);
+        if diags
+            .warnings
+            .iter()
+            .any(|r| collapse_whitespace(r).contains(&needle))
+        {
+            problems.push(format!(
+                "a warning diagnostic contained `{}`, which `should_not_warn` forbids",
+                forbid
+            ));
+        }
+    }
+    for forbid in &expect.should_not_spanned {
+        let norm = normalize_spanned(forbid);
+        if diags
+            .highlights
+            .iter()
+            .any(|h| normalize_spanned(h) == norm)
+        {
+            problems.push(format!(
+                "a diagnostic underlined code equal to `{}`, which `should_not_spanned` forbids",
+                forbid
+            ));
+        }
+    }
+
+    // Exact counts of the *real* diagnostics (rustc's summary lines already dropped
+    // from `errors`/`warnings` by [`parse_rustc_json`]).
+    if let Some(n) = expect.error_count {
+        if diags.errors.len() != n {
+            problems.push(format!(
+                "expected exactly {} error diagnostic(s), but found {}",
+                n,
+                diags.errors.len()
+            ));
+        }
+    }
+    if let Some(n) = expect.warn_count {
+        if diags.warnings.len() != n {
+            problems.push(format!(
+                "expected exactly {} warning diagnostic(s), but found {}",
+                n,
+                diags.warnings.len()
+            ));
+        }
+    }
+
     problems
 }
 
@@ -4547,6 +4596,17 @@ fn check_ui(
 /// code and the underlined code do not matter.
 fn normalize_spanned(code: &str) -> String {
     code.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Whether `message` is rustc's end-of-run warning tally — "N warnings emitted" or
+/// "1 warning emitted" — which is a summary line, not a real warning diagnostic, and
+/// so must not inflate `warn_count` (the error tally, "aborting due to …", is matched
+/// by its own prefix at the call site).
+fn is_warning_count_summary(message: &str) -> bool {
+    (message.ends_with(" warning emitted") || message.ends_with(" warnings emitted"))
+        && message.split(' ').next().map_or(false, |first| {
+            !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 /// Collapses every run of whitespace (spaces, tabs and line breaks) to a single
@@ -4582,14 +4642,22 @@ fn parse_rustc_json(stderr: &str) -> UiDiagnostics {
             None => continue,
         };
         let level = value.get("level").and_then(Json::as_str).unwrap_or("");
+        let message = value.get("message").and_then(Json::as_str).unwrap_or("");
         if let Some(rendered) = value.get("rendered").and_then(Json::as_str) {
             if !diags.rendered.is_empty() {
                 diags.rendered.push('\n');
             }
             diags.rendered.push_str(rendered);
+            // rustc closes a run with a count-only summary carrying the diagnostic's
+            // own level: "aborting due to N previous errors" (error) and "N warnings
+            // emitted" (warning). These are tallies, not real diagnostics, so they
+            // stay out of the matched/counted lists — but remain in `rendered`, the
+            // human output shown on a failure.
             if level.starts_with("error") {
-                diags.errors.push(rendered.to_string());
-            } else if level.starts_with("warning") {
+                if !message.starts_with("aborting due to") {
+                    diags.errors.push(rendered.to_string());
+                }
+            } else if level.starts_with("warning") && !is_warning_count_summary(message) {
                 diags.warnings.push(rendered.to_string());
             }
         }
@@ -5435,7 +5503,25 @@ struct ExternalCrate {
 /// last `-` (a crate name has no `-`, a hash is hex); should several builds of one
 /// crate be left over, the newest is the one Cargo's own linking would pick.
 pub(crate) fn scan_build_artifacts(base: &Path) -> (BTreeMap<String, PathBuf>, BTreeSet<PathBuf>) {
-    let mut rlibs: BTreeMap<String, (std::time::SystemTime, PathBuf)> = BTreeMap::new();
+    let (grouped, dirs) = scan_build_artifacts_grouped(base);
+    // The candidates come back newest-first, so the first is the newest build.
+    let newest = grouped
+        .into_iter()
+        .filter_map(|(name, paths)| paths.into_iter().next().map(|path| (name, path)))
+        .collect();
+    (newest, dirs)
+}
+
+/// Like [`scan_build_artifacts`] but keeps *every* `lib<crate>-<hash>.rlib` found for
+/// each crate name (newest first), not just the newest. The test-time harness
+/// ([`crate::ui`]) needs them all so it can pick the one built by the current
+/// toolchain, rather than silently linking whichever is newest — which, with several
+/// toolchains sharing one target directory, may be another compiler's and fail with
+/// `E0514`.
+pub(crate) fn scan_build_artifacts_grouped(
+    base: &Path,
+) -> (BTreeMap<String, Vec<PathBuf>>, BTreeSet<PathBuf>) {
+    let mut rlibs: BTreeMap<String, Vec<(std::time::SystemTime, PathBuf)>> = BTreeMap::new();
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut stack = vec![base.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -5486,21 +5572,21 @@ pub(crate) fn scan_build_artifacts(base: &Path) -> (BTreeMap<String, PathBuf>, B
                 .metadata()
                 .and_then(|meta| meta.modified())
                 .unwrap_or(std::time::UNIX_EPOCH);
-            if rlibs
-                .get(crate_name)
-                .map_or(true, |(best, _)| mtime >= *best)
-            {
-                rlibs.insert(crate_name.to_string(), (mtime, entry.path()));
-            }
+            rlibs
+                .entry(crate_name.to_string())
+                .or_default()
+                .push((mtime, entry.path()));
         }
     }
-    (
-        rlibs
-            .into_iter()
-            .map(|(name, (_, path))| (name, path))
-            .collect(),
-        dirs,
-    )
+    let grouped = rlibs
+        .into_iter()
+        .map(|(name, mut cands)| {
+            // Newest first (ties broken by path, so the order is deterministic).
+            cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            (name, cands.into_iter().map(|(_, path)| path).collect())
+        })
+        .collect();
+    (grouped, dirs)
 }
 
 /// Reads the artifacts out of the JSON messages of a `cargo build
@@ -9576,6 +9662,21 @@ name = \"last\"
         items.iter().map(|s| Some(s.to_string())).collect()
     }
 
+    /// A `UiExpectations` with just the three positive lists set (the common case
+    /// for these checker tests); the negatives and counts stay unset.
+    fn exp(
+        should_errors: Vec<Option<String>>,
+        should_warns: Vec<Option<String>>,
+        should_spanned: Vec<String>,
+    ) -> UiExpectations {
+        UiExpectations {
+            should_errors,
+            should_warns,
+            should_spanned,
+            ..UiExpectations::default()
+        }
+    }
+
     #[test]
     fn error_test_passes_when_the_expected_error_and_span_appear() {
         let diags = parse_rustc_json(ERROR_JSON);
@@ -9583,9 +9684,7 @@ name = \"last\"
         let problems = check_ui(
             false,
             &diags,
-            &opt_strs(&["mismatched types"]),
-            &[],
-            &strs(&["\"x\""]),
+            &exp(opt_strs(&["mismatched types"]), vec![], strs(&["\"x\""])),
         );
         assert!(problems.is_empty(), "{:?}", problems);
     }
@@ -9593,7 +9692,11 @@ name = \"last\"
     #[test]
     fn error_test_fails_when_compilation_unexpectedly_succeeds() {
         let diags = parse_rustc_json("");
-        let problems = check_ui(true, &diags, &opt_strs(&["mismatched types"]), &[], &[]);
+        let problems = check_ui(
+            true,
+            &diags,
+            &exp(opt_strs(&["mismatched types"]), vec![], vec![]),
+        );
         assert!(problems
             .iter()
             .any(|p| p.contains("expected compilation to fail")));
@@ -9605,9 +9708,11 @@ name = \"last\"
         let problems = check_ui(
             false,
             &diags,
-            &opt_strs(&["some other error"]),
-            &[],
-            &strs(&["not underlined"]),
+            &exp(
+                opt_strs(&["some other error"]),
+                vec![],
+                strs(&["not underlined"]),
+            ),
         );
         assert!(problems.iter().any(|p| p.contains("some other error")));
         assert!(problems.iter().any(|p| p.contains("not underlined")));
@@ -9628,9 +9733,11 @@ name = \"last\"
         let problems = check_ui(
             false,
             &diags,
-            &opt_strs(&["multiple different versions of crate `foo`"]),
-            &opt_strs(&["long warning message about"]),
-            &[],
+            &exp(
+                opt_strs(&["multiple different versions of crate `foo`"]),
+                opt_strs(&["long warning message about"]),
+                vec![],
+            ),
         );
         assert!(problems.is_empty(), "{:?}", problems);
 
@@ -9638,9 +9745,7 @@ name = \"last\"
         let problems = check_ui(
             false,
             &diags,
-            &opt_strs(&["no such text anywhere"]),
-            &[],
-            &[],
+            &exp(opt_strs(&["no such text anywhere"]), vec![], vec![]),
         );
         assert!(problems.iter().any(|p| p.contains("no such text anywhere")));
     }
@@ -9652,18 +9757,18 @@ name = \"last\"
         assert!(check_ui(
             false,
             &diags,
-            &opt_strs(&["mismatched types", "E0308"]),
-            &[],
-            &[]
+            &exp(opt_strs(&["mismatched types", "E0308"]), vec![], vec![]),
         )
         .is_empty());
         // One present, one absent → AND fails (it is not OR, which would pass here).
         let problems = check_ui(
             false,
             &diags,
-            &opt_strs(&["mismatched types", "nowhere in the output"]),
-            &[],
-            &[],
+            &exp(
+                opt_strs(&["mismatched types", "nowhere in the output"]),
+                vec![],
+                vec![],
+            ),
         );
         assert!(problems.iter().any(|p| p.contains("nowhere in the output")));
         assert!(!problems.iter().any(|p| p.contains("mismatched types")));
@@ -9676,10 +9781,8 @@ name = \"last\"
         let problems = check_ui(
             true,
             &diags,
-            &[],
-            &opt_strs(&["unused variable"]),
             // The span is written with different spacing; normalization matches it.
-            &strs(&[" x "]),
+            &exp(vec![], opt_strs(&["unused variable"]), strs(&[" x "])),
         );
         assert!(problems.is_empty(), "{:?}", problems);
     }
@@ -9688,10 +9791,10 @@ name = \"last\"
     fn bare_should_error_asserts_only_that_compilation_fails() {
         // Bare `should_error` (no substring): a failed compile passes...
         let diags = parse_rustc_json(ERROR_JSON);
-        assert!(check_ui(false, &diags, &[None], &[], &[]).is_empty());
+        assert!(check_ui(false, &diags, &exp(vec![None], vec![], vec![])).is_empty());
         // ...and a successful compile fails the direction check.
         let empty = parse_rustc_json("");
-        let problems = check_ui(true, &empty, &[None], &[], &[]);
+        let problems = check_ui(true, &empty, &exp(vec![None], vec![], vec![]));
         assert!(problems
             .iter()
             .any(|p| p.contains("expected compilation to fail")));
@@ -9701,10 +9804,10 @@ name = \"last\"
     fn bare_should_warn_requires_any_warning() {
         // Bare `should_warn`: a clean compile with a warning passes...
         let warn = parse_rustc_json(WARN_JSON);
-        assert!(check_ui(true, &warn, &[], &[None], &[]).is_empty());
+        assert!(check_ui(true, &warn, &exp(vec![], vec![None], vec![])).is_empty());
         // ...but a clean compile with no warnings does not.
         let clean = parse_rustc_json("");
-        let problems = check_ui(true, &clean, &[], &[None], &[]);
+        let problems = check_ui(true, &clean, &exp(vec![], vec![None], vec![]));
         assert!(problems.iter().any(|p| p.contains("at least one warning")));
     }
 
@@ -9712,10 +9815,123 @@ name = \"last\"
     fn warn_test_fails_when_compilation_unexpectedly_fails() {
         let diags = parse_rustc_json(ERROR_JSON);
         // A warn-test (no `should_error`) whose subcrate failed to compile.
-        let problems = check_ui(false, &diags, &[], &opt_strs(&["unused variable"]), &[]);
+        let problems = check_ui(
+            false,
+            &diags,
+            &exp(vec![], opt_strs(&["unused variable"]), vec![]),
+        );
         assert!(problems
             .iter()
             .any(|p| p.contains("expected the subcrate to compile")));
+    }
+
+    /// rustc's end-of-run summary lines ("aborting due to N previous errors",
+    /// "N warnings emitted") carry the diagnostic's own level but are tallies, not
+    /// real diagnostics, so they are kept out of `errors`/`warnings` (and the counts)
+    /// while staying in the rendered human output.
+    #[test]
+    fn summary_lines_do_not_count_as_diagnostics() {
+        let json = format!(
+            "{e}\n{e}\n{abort}\n{w}\n{wsum}",
+            e = ERROR_JSON,
+            abort = r#"{"message":"aborting due to 2 previous errors","level":"error","spans":[],"children":[],"rendered":"error: aborting due to 2 previous errors\n"}"#,
+            w = WARN_JSON,
+            wsum = r#"{"message":"1 warning emitted","level":"warning","spans":[],"children":[],"rendered":"warning: 1 warning emitted\n"}"#,
+        );
+        let diags = parse_rustc_json(&json);
+        // Two real errors (not three — the "aborting due to" line is a tally).
+        assert_eq!(diags.errors.len(), 2);
+        // One real warning (not two).
+        assert_eq!(diags.warnings.len(), 1);
+        // The tallies are still in the human output shown on a failure.
+        assert!(diags.rendered.contains("aborting due to 2 previous errors"));
+        assert!(diags.rendered.contains("1 warning emitted"));
+    }
+
+    #[test]
+    fn error_count_requires_the_exact_number_of_errors() {
+        let two = parse_rustc_json(&format!("{}\n{}", ERROR_JSON, ERROR_JSON));
+        let count = |n| UiExpectations {
+            error_count: Some(n),
+            ..UiExpectations::default()
+        };
+        // Exactly two errors: a count of 2 holds, 1 and 3 do not.
+        assert!(check_ui(false, &two, &count(2)).is_empty());
+        assert!(check_ui(false, &two, &count(1))
+            .iter()
+            .any(|p| p.contains("exactly 1 error")));
+        assert!(check_ui(false, &two, &count(3))
+            .iter()
+            .any(|p| p.contains("exactly 3 error")));
+    }
+
+    #[test]
+    fn error_count_zero_demands_a_clean_compile() {
+        let zero = UiExpectations {
+            error_count: Some(0),
+            ..UiExpectations::default()
+        };
+        // `error_count = 0` expects success: a clean compile passes...
+        let clean = parse_rustc_json("");
+        assert!(check_ui(true, &clean, &zero).is_empty());
+        // ...and a failing compile is caught by the direction check.
+        let diags = parse_rustc_json(ERROR_JSON);
+        assert!(check_ui(false, &diags, &zero)
+            .iter()
+            .any(|p| p.contains("expected the subcrate to compile")));
+    }
+
+    #[test]
+    fn warn_count_requires_the_exact_number_of_warnings() {
+        let two = parse_rustc_json(&format!("{}\n{}", WARN_JSON, WARN_JSON));
+        let count = |n| UiExpectations {
+            warn_count: Some(n),
+            ..UiExpectations::default()
+        };
+        assert!(check_ui(true, &two, &count(2)).is_empty());
+        assert!(check_ui(true, &two, &count(1))
+            .iter()
+            .any(|p| p.contains("exactly 1 warning")));
+    }
+
+    #[test]
+    fn should_not_error_forbids_a_matching_error() {
+        let diags = parse_rustc_json(ERROR_JSON);
+        // The error says "mismatched types": forbidding that text fails...
+        let bad = UiExpectations {
+            should_errors: vec![None],
+            should_not_errors: strs(&["mismatched types"]),
+            ..UiExpectations::default()
+        };
+        assert!(check_ui(false, &diags, &bad)
+            .iter()
+            .any(|p| p.contains("should_not_error")));
+        // ...while forbidding text that is absent passes.
+        let good = UiExpectations {
+            should_errors: vec![None],
+            should_not_errors: strs(&["E0277"]),
+            ..UiExpectations::default()
+        };
+        assert!(check_ui(false, &diags, &good).is_empty());
+    }
+
+    #[test]
+    fn should_not_spanned_forbids_an_underlined_fragment() {
+        let diags = parse_rustc_json(ERROR_JSON); // underlines `"x"`
+        let bad = UiExpectations {
+            should_errors: vec![None],
+            should_not_spanned: strs(&["\"x\""]),
+            ..UiExpectations::default()
+        };
+        assert!(check_ui(false, &diags, &bad)
+            .iter()
+            .any(|p| p.contains("should_not_spanned")));
+        let good = UiExpectations {
+            should_errors: vec![None],
+            should_not_spanned: strs(&["not_underlined"]),
+            ..UiExpectations::default()
+        };
+        assert!(check_ui(false, &diags, &good).is_empty());
     }
 
     #[test]

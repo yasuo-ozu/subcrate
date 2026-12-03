@@ -38,7 +38,7 @@ build = ["subcrate-core", "syn", "proc-macro2", "template-quote", "safegraph"]
 # crate in the graph it reaches (slowing their proc-macro work and changing
 # `proc_macro2::Span` behaviour). On by default; keep the build helper without it with
 # `default-features = false, features = ["build"]`.
-precise-diagnostics = ["build", "proc-macro2/span-locations"]
+precise-diagnostics = ["build", "proc-macro2/span-locations", "subcrate-macros/span-locations"]
 
 [workspace]
 resolver = "2"

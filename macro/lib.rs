@@ -188,11 +188,12 @@ fn expand_harness(
         .filter(|attr| matches!(attr.style, syn::AttrStyle::Outer))
         .collect();
 
-    // The crate-root source compiled for the case: crate-level inner attributes
-    // first, then the items, as written. It is embedded as a string and compiled by
-    // `rustc` at test time, never as live code here — so a `should_error` body does
-    // not break this crate's own build.
-    let body_src = quote! { #(#inner)* #(#items)* }.to_string();
+    // The crate-root source compiled for the case. It is embedded as a string and
+    // compiled by `rustc` at test time, never as live code here — so a `should_error`
+    // body does not break this crate's own build. Prefer the body's original source
+    // text, so comments and (with source locations) the real file's line numbers
+    // survive in diagnostics; fall back to re-printing the tokens.
+    let body_src = case_body_source(item_mod, inner, items);
 
     let deps: Vec<proc_macro2::TokenStream> = args
         .deps
@@ -208,6 +209,11 @@ fn expand_harness(
     let should_errors = ui_opts(&args.ui.should_errors);
     let should_warns = ui_opts(&args.ui.should_warns);
     let should_spanned = &args.ui.should_spanned;
+    let should_not_errors = &args.ui.should_not_errors;
+    let should_not_warns = &args.ui.should_not_warns;
+    let should_not_spanned = &args.ui.should_not_spanned;
+    let error_count = option_usize(args.ui.error_count);
+    let warn_count = option_usize(args.ui.warn_count);
 
     let edition = match &args.edition {
         Some(e) => quote! { ::core::option::Option::Some(#e) },
@@ -228,6 +234,11 @@ fn expand_harness(
                     should_errors: &[ #(#should_errors),* ],
                     should_warns: &[ #(#should_warns),* ],
                     should_spanned: &[ #(#should_spanned),* ],
+                    should_not_errors: &[ #(#should_not_errors),* ],
+                    should_not_warns: &[ #(#should_not_warns),* ],
+                    should_not_spanned: &[ #(#should_not_spanned),* ],
+                    error_count: #error_count,
+                    warn_count: #warn_count,
                 },
             });
         }
@@ -242,6 +253,82 @@ fn ui_opts(opts: &[Option<String>]) -> Vec<proc_macro2::TokenStream> {
             None => quote! { ::core::option::Option::None },
         })
         .collect()
+}
+
+/// Renders an `error_count`/`warn_count` as an `Option<usize>` literal.
+fn option_usize(count: Option<usize>) -> proc_macro2::TokenStream {
+    match count {
+        Some(n) => quote! { ::core::option::Option::Some(#n) },
+        None => quote! { ::core::option::Option::None },
+    }
+}
+
+/// The crate-root source a test-time case hands to `rustc` on stdin.
+///
+/// It prefers the module body's *original* source text, recovered from the braces'
+/// span: that keeps comments and the body's own line breaks, and — when source
+/// locations are available (`span-locations`, on via `subcrate`'s default
+/// `precise-diagnostics`) — pads the front so the body sits at its original file line
+/// and column, so rustc's diagnostics point into the real file. When the span carries
+/// no source text (a macro-made span, or a toolchain that cannot report it) it falls
+/// back to re-printing the tokens, as before (one line, no comments).
+fn case_body_source(item_mod: &ItemMod, inner: &[syn::Attribute], items: &[syn::Item]) -> String {
+    original_body_source(item_mod).unwrap_or_else(|| quote! { #(#inner)* #(#items)* }.to_string())
+}
+
+/// The module body's original source (crate-level inner attributes and items), from
+/// the braces' span. The outer `{`/`}` are blanked to spaces — kept, not removed, so
+/// the interior keeps its original columns — and the front is padded (see
+/// [`body_lead`]). `None` when the span has no recoverable source text.
+fn original_body_source(item_mod: &ItemMod) -> Option<String> {
+    let (brace, _) = item_mod.content.as_ref()?;
+    let span = brace.span.join();
+    let text = span.source_text()?;
+    let body = blank_outer_braces(&text)?;
+    Some(format!("{}{}", body_lead(&span), body))
+}
+
+/// Replaces the outer `{` and `}` of a brace span's source text with spaces, keeping
+/// the byte length so the interior keeps its columns. `None` if the text is not the
+/// expected `{ … }`.
+fn blank_outer_braces(text: &str) -> Option<String> {
+    if text.len() < 2 || !text.starts_with('{') || !text.ends_with('}') {
+        return None;
+    }
+    // `{` and `}` are one ASCII byte each, so slicing off the ends is safe.
+    Some(format!(" {} ", &text[1..text.len() - 1]))
+}
+
+/// The blank lines and leading spaces to prepend so the body appears at its original
+/// file line and column, keeping rustc's reported locations pointing into the real
+/// file. Needs source locations; without them the body starts at line 1 and only its
+/// internal line breaks are preserved.
+#[cfg(feature = "span-locations")]
+fn body_lead(span: &Span) -> String {
+    let start = span.start();
+    // `line` is 1-based, `column` 0-based.
+    body_lead_from(start.line, start.column)
+}
+
+#[cfg(not(feature = "span-locations"))]
+fn body_lead(_span: &Span) -> String {
+    String::new()
+}
+
+/// The leading padding for a body that starts at 1-based `line`, 0-based `column`:
+/// `line - 1` newlines then `column` spaces, so the first body character lands at that
+/// exact file position. `line == 0` (a toolchain that reports no real location) yields
+/// no newlines, keeping the body on line 1 rather than underflowing. Pure so it can be
+/// tested without a real span.
+// Only `body_lead` (behind `span-locations`) and the tests call it.
+#[cfg_attr(not(feature = "span-locations"), allow(dead_code))]
+fn body_lead_from(line: usize, column: usize) -> String {
+    let mut lead = String::new();
+    if line > 1 {
+        lead.push_str(&"\n".repeat(line - 1));
+    }
+    lead.push_str(&" ".repeat(column));
+    lead
 }
 
 /// Produces the `use` items that bring a library subcrate's dependencies into
@@ -482,4 +569,44 @@ fn manifest_dir() -> Option<String> {
 
 fn subcrate_core_manifest_name() -> &'static str {
     "subcrate-manifest.txt"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{blank_outer_braces, body_lead_from};
+
+    #[test]
+    fn body_lead_puts_the_body_at_its_original_line_and_column() {
+        // A `{` on line 4, 0-based column 11: 3 newlines then 11 spaces, so the body's
+        // first character (the blanked `{`) lands at line 4, column 11 — exactly where
+        // it was in the source file, keeping rustc's reported line/column honest.
+        let lead = body_lead_from(4, 11);
+        assert_eq!(lead, "\n\n\n           ");
+        assert_eq!(lead.matches('\n').count(), 3);
+        // A module at the very top (line 1) gets no newlines, only the column padding.
+        assert_eq!(body_lead_from(1, 0), "");
+        assert_eq!(body_lead_from(1, 4), "    ");
+        // A toolchain that reports no location (line 0) must not underflow `line - 1`.
+        assert_eq!(body_lead_from(0, 0), "");
+    }
+
+    #[test]
+    fn blank_outer_braces_keeps_the_interior_and_its_columns() {
+        // The outer braces become spaces (kept, not dropped) so every interior
+        // character stays at its original column; the byte length is unchanged.
+        let text = "{\n    let _: u8 = \"x\";\n}";
+        let body = blank_outer_braces(text).unwrap();
+        assert_eq!(body.len(), text.len());
+        assert!(body.starts_with(' ') && body.ends_with(' '));
+        assert!(body.contains("    let _: u8 = \"x\";"));
+        assert!(!body.contains('{') && !body.contains('}'));
+    }
+
+    #[test]
+    fn blank_outer_braces_rejects_a_non_brace_string() {
+        // A span whose source text is not a `{ … }` falls back to the token reprint.
+        assert!(blank_outer_braces("let x = 1;").is_none());
+        assert!(blank_outer_braces("").is_none());
+        assert!(blank_outer_braces("{").is_none());
+    }
 }

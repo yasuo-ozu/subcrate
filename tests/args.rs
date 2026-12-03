@@ -170,3 +170,60 @@ fn bare_should_error_and_should_warn_parse_without_a_value() {
     // A bare `should_spanned` is rejected: it has nothing to compare.
     assert!(parse("should_spanned").is_err());
 }
+
+#[test]
+fn negative_and_count_expectations_parse() {
+    let args = parse(concat!(
+        r#"should_not_error = "E0277", should_not_warn = "deprecated", "#,
+        r#"should_not_spanned = "foo", error_count = 3, warn_count = 0"#,
+    ))
+    .unwrap();
+    assert_eq!(args.ui.should_not_errors, vec!["E0277".to_string()]);
+    assert_eq!(args.ui.should_not_warns, vec!["deprecated".to_string()]);
+    assert_eq!(args.ui.should_not_spanned, vec!["foo".to_string()]);
+    assert_eq!(args.ui.error_count, Some(3));
+    assert_eq!(args.ui.warn_count, Some(0));
+    assert!(args.is_ui_test());
+    // A positive `error_count` means the subcrate is expected to fail.
+    assert!(args.expects_error());
+
+    // `error_count = 0` is a UI test, but one expected to *compile*.
+    let zero = parse("error_count = 0").unwrap();
+    assert!(zero.is_ui_test());
+    assert!(!zero.expects_error());
+
+    // `warn_count` / negatives alone do not make a subcrate expected to fail.
+    let warn_only = parse(r#"warn_count = 2, should_not_error = "E0308""#).unwrap();
+    assert!(warn_only.is_ui_test());
+    assert!(!warn_only.expects_error());
+
+    // Editing a negative or a count changes the internal name, so the check re-runs.
+    assert_ne!(name(&parse("error_count = 1").unwrap()), name(&args));
+    assert_ne!(
+        name(&parse(r#"should_not_error = "a""#).unwrap()),
+        name(&parse(r#"should_not_error = "b""#).unwrap())
+    );
+}
+
+#[test]
+fn bare_and_malformed_negative_and_count_forms_are_rejected() {
+    // These keys need a value; the bare path form is an error (not a dependency).
+    assert!(parse("should_not_error").is_err());
+    assert!(parse("should_not_warn").is_err());
+    assert!(parse("should_not_spanned").is_err());
+    assert!(parse("error_count").is_err());
+    assert!(parse("warn_count").is_err());
+    // A count needs an integer literal, not a string or a negative number.
+    assert!(parse(r#"error_count = "3""#).is_err());
+    assert!(parse("error_count = -1").is_err());
+    assert!(parse("warn_count = true").is_err());
+
+    // A negative must carry a non-empty string literal — an empty one is degenerate
+    // (every message contains the empty string), and a path value is a mistake, not a
+    // dependency rename.
+    assert!(parse(r#"should_not_error = """#).is_err());
+    assert!(parse(r#"should_not_warn = """#).is_err());
+    assert!(parse(r#"should_not_spanned = """#).is_err());
+    assert!(parse("should_not_error = some_dep").is_err());
+    assert!(parse("should_not_spanned = other").is_err());
+}

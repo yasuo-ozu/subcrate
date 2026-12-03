@@ -16,3 +16,10 @@ subcrate-core = { path = "../core", version = "0.3.1" }
 syn = { version = "2", features = ["full", "parsing", "printing"] }
 proc-macro2 = "1"
 template-quote = "0.5"
+
+[features]
+# Turn on `proc-macro2`'s source locations so a test-time UI case (`subcrate::ui`)
+# can prepend the right blank lines to its body and keep the original file's line
+# numbers in diagnostics. `subcrate`'s `precise-diagnostics` feature enables it; with
+# it off the case body still carries its comments, only without the line offset.
+span-locations = ["proc-macro2/span-locations"]

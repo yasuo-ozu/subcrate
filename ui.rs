@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -72,6 +72,17 @@ pub struct Expect {
     /// `should_spanned`: a diagnostic must underline code equal to each string
     /// (whitespace ignored).
     pub should_spanned: &'static [&'static str],
+    /// `should_not_error`: no error diagnostic may contain any of these strings.
+    pub should_not_errors: &'static [&'static str],
+    /// `should_not_warn`: no warning diagnostic may contain any of these strings.
+    pub should_not_warns: &'static [&'static str],
+    /// `should_not_spanned`: no diagnostic may underline code equal to any of these
+    /// strings (whitespace ignored).
+    pub should_not_spanned: &'static [&'static str],
+    /// `error_count = N`: exactly `N` error diagnostics must be emitted.
+    pub error_count: Option<usize>,
+    /// `warn_count = N`: exactly `N` warning diagnostics must be emitted.
+    pub warn_count: Option<usize>,
 }
 
 /// The edition a case is compiled with when it sets no `edition = "…"`.
@@ -90,18 +101,23 @@ pub fn run(case: &Case) {
 }
 
 fn try_run(case: &Case) -> Result<(), String> {
-    let (rlibs, search_dirs) = artifacts()?;
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+    let (candidates, search_dirs) = artifacts()?;
+    // The running compiler's version string, which rustc embeds verbatim in every
+    // artifact it builds, so a case links the dependency built by *this* toolchain —
+    // not whichever copy is newest, which may be another toolchain's and fail with
+    // `E0514` when several share one target directory (issue 3). Only needed when the
+    // case has dependencies to resolve; `None` if `rustc --version` could not be run,
+    // in which case the check is skipped.
+    let version = if case.deps.is_empty() {
+        None
+    } else {
+        rustc_version_string(&rustc)
+    };
+
     let mut externs = Vec::with_capacity(case.deps.len());
     for dep in case.deps {
-        let rlib = rlibs.get(dep.krate).ok_or_else(|| {
-            format!(
-                "could not find a compiled `{krate}` among this test crate's build artifacts. \
-                 A `#[subcrate(::{krate}, should_error)]` dependency has to be a dependency of this \
-                 crate too — add `{krate}` under `[dependencies]` or `[dev-dependencies]`, and \
-                 refer to it by its real crate name (a Cargo rename is not resolved here).",
-                krate = dep.krate,
-            )
-        })?;
+        let rlib = resolve_dep(dep.krate, &candidates, version.as_deref())?;
         // `--emit=metadata` resolves dependencies by their `.rmeta` (the `.rlib` may
         // be a pipelined metadata stub rustc rejects), as `cargo check` does; fall
         // back to the `.rlib` when no `.rmeta` sits beside it.
@@ -111,7 +127,6 @@ fn try_run(case: &Case) -> Result<(), String> {
     }
 
     let out_dir = scratch_dir(case.name)?;
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
     let mut cmd = Command::new(&rustc);
     cmd.arg("-") // read the crate root from stdin
         .arg("--edition")
@@ -150,35 +165,67 @@ fn try_run(case: &Case) -> Result<(), String> {
         .map_err(|e| format!("failed to run rustc: {}", e))?;
     let _ = std::fs::remove_dir_all(&out_dir);
 
-    let should_errors: Vec<Option<String>> = owned_opts(case.expect.should_errors);
-    let should_warns: Vec<Option<String>> = owned_opts(case.expect.should_warns);
-    let should_spanned: Vec<String> = case
-        .expect
-        .should_spanned
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let stderr = String::from_utf8_lossy(&output.stderr);
 
-    crate::build::ui_check_from_json(
-        output.status.success(),
-        &String::from_utf8_lossy(&output.stderr),
-        &should_errors,
-        &should_warns,
-        &should_spanned,
-    )
+    let expect = subcrate_core::UiExpectations {
+        should_errors: owned_opts(case.expect.should_errors),
+        should_warns: owned_opts(case.expect.should_warns),
+        should_spanned: owned_strs(case.expect.should_spanned),
+        should_not_errors: owned_strs(case.expect.should_not_errors),
+        should_not_warns: owned_strs(case.expect.should_not_warns),
+        should_not_spanned: owned_strs(case.expect.should_not_spanned),
+        error_count: case.expect.error_count,
+        warn_count: case.expect.warn_count,
+    };
+
+    let result = crate::build::ui_check_from_json(output.status.success(), &stderr, &expect);
+    // If the case failed its check, diagnose the environment problem that `resolve_dep`
+    // cannot prevent: a dependency compiled by another toolchain is an incompatible
+    // build, not a failed assertion. `resolve_dep` keeps the directly-linked `--extern`
+    // on this toolchain, but a *transitive* dependency reached through the shared `-L`
+    // path can still be a foreign build (rustc picks it by crate hash, which can collide
+    // across toolchains). Replace the opaque "expectation not met" with guidance. Only
+    // on failure, so a passing case whose source merely mentions `E0514` is untouched.
+    if result.is_err() && is_toolchain_mismatch(&stderr) {
+        return Err(format!(
+            "a dependency was compiled by a different toolchain than the one running this \
+             test (rustc reported an incompatible-version error, E0514/E0519). This happens \
+             when several toolchains share one target directory. Give each toolchain its own \
+             target directory (set `CARGO_TARGET_DIR`), or `cargo clean` and rebuild with the \
+             current one.\n\n{}",
+            stderr.trim()
+        ));
+    }
+    result
 }
+
+/// Whether rustc's JSON output reports a crate built by an incompatible toolchain
+/// (`E0514`, or `E0519` for an incompatible `-C metadata`/feature set). Matches the
+/// JSON `"code"` field — not a bare `E0514` substring, which a case's own source text
+/// could contain — plus the rendered phrase as a fallback for non-JSON output.
+fn is_toolchain_mismatch(stderr: &str) -> bool {
+    stderr.contains(r#""code":"E0514""#)
+        || stderr.contains(r#""code":"E0519""#)
+        || stderr.contains("compiled by an incompatible version of rustc")
+}
+
+/// Each crate name (as in `lib<crate>-<hash>.rlib`) mapped to *every* artifact found
+/// for it (deduplicated), from which [`resolve_dep`] picks the current toolchain's
+/// newest build.
+type ArtifactIndex = BTreeMap<String, Vec<PathBuf>>;
 
 /// The compiled crates available to a case and the directories to search for their
 /// own dependencies (`-L dependency=…`), gathered from the running test crate's own
 /// build output. Returns a map from crate name (as in `lib<crate>-<hash>.rlib`) to
-/// its newest artifact.
+/// *every* artifact found for it, so [`resolve_dep`] can pick the one built by the
+/// current toolchain.
 ///
 /// It scans the `deps` and `build` directories under the profile root
 /// (`target/<profile>`): a stable toolchain puts a crate's file in
 /// `deps/lib<crate>-<hash>.rlib`, a recent nightly under `build/<pkg>/<hash>/out/`.
 /// It deliberately avoids `subcrate-owner-deps/` (the build helper's private nested
 /// target), so only the crates this test crate actually links are seen.
-fn artifacts() -> Result<(BTreeMap<String, PathBuf>, BTreeSet<PathBuf>), String> {
+fn artifacts() -> Result<(ArtifactIndex, BTreeSet<PathBuf>), String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("could not locate the test binary: {}", e))?;
     let exe_dir = exe
@@ -186,20 +233,130 @@ fn artifacts() -> Result<(BTreeMap<String, PathBuf>, BTreeSet<PathBuf>), String>
         .ok_or_else(|| "the test binary has no parent directory".to_string())?;
     let root = profile_root(exe_dir);
 
-    let mut rlibs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut rlibs: ArtifactIndex = BTreeMap::new();
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    // `deps` and `build` can both hold a build of the same crate; merging keeps them
+    // all as candidates. `resolve_dep` then filters by toolchain and takes the newest,
+    // so having several is fine rather than ambiguous — it never has to guess blindly.
     for sub in ["deps", "build"] {
         let base = root.join(sub);
         if !base.is_dir() {
             continue;
         }
-        let (found, found_dirs) = crate::build::scan_build_artifacts(&base);
-        for (name, path) in found {
-            rlibs.entry(name).or_insert(path);
+        let (found, found_dirs) = crate::build::scan_build_artifacts_grouped(&base);
+        for (name, paths) in found {
+            rlibs.entry(name).or_default().extend(paths);
         }
         dirs.extend(found_dirs);
     }
+    // Guard against the same path landing in the list twice (e.g. a directory reachable
+    // from both scans), which would otherwise skew the newest-of selection and `-L`.
+    for paths in rlibs.values_mut() {
+        paths.sort();
+        paths.dedup();
+    }
     Ok((rlibs, dirs))
+}
+
+/// Resolves one external dependency to the `.rlib` built by the current toolchain.
+///
+/// `candidates` is every `lib<krate>-<hash>.rlib` found for the crate. When the
+/// compiler `version` is known, builds made by a *different* toolchain are dropped
+/// (see [`artifact_built_by`]); otherwise rustc might be handed another toolchain's
+/// rlib and reject it with `E0514`. A candidate that cannot be read is kept — better
+/// to try it than to discard the only copy. Among the builds left for this toolchain
+/// the newest is taken, matching how Cargo's own linking resolves several builds (so
+/// a dependency rebuilt with other features in the same target directory does not stop
+/// the test, it just links the most recent). It is an error only when *nothing* is
+/// left: the crate is not a dependency at all, or every build is another toolchain's.
+fn resolve_dep(
+    krate: &str,
+    candidates: &ArtifactIndex,
+    version: Option<&str>,
+) -> Result<PathBuf, String> {
+    let found: &[PathBuf] = candidates.get(krate).map(Vec::as_slice).unwrap_or(&[]);
+    if found.is_empty() {
+        return Err(format!(
+            "could not find a compiled `{krate}` among this test crate's build artifacts. \
+             A `#[subcrate(::{krate}, should_error)]` dependency has to be a dependency of this \
+             crate too — add `{krate}` under `[dependencies]` or `[dev-dependencies]`, and \
+             refer to it by its real crate name (a Cargo rename is not resolved here).",
+            krate = krate,
+        ));
+    }
+
+    let matching: Vec<&PathBuf> = match version {
+        Some(version) => found
+            .iter()
+            .filter(|rlib| artifact_built_by(rlib, version).unwrap_or(true))
+            .collect(),
+        None => found.iter().collect(),
+    };
+
+    match matching.into_iter().max_by_key(|rlib| file_mtime(rlib)) {
+        Some(rlib) => Ok(rlib.clone()),
+        None => Err(format!(
+            "every compiled `{krate}` among this test crate's build artifacts ({n} found) was built \
+             by a different toolchain than the one running this test. Build the dependency with \
+             this toolchain, or give each toolchain its own target directory (set \
+             `CARGO_TARGET_DIR`).",
+            krate = krate,
+            n = found.len(),
+        )),
+    }
+}
+
+/// The last-modified time of `path`, or the epoch when it cannot be read — for
+/// picking the newest of several builds, as Cargo's own linking would.
+fn file_mtime(path: &Path) -> std::time::SystemTime {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .unwrap_or(std::time::UNIX_EPOCH)
+}
+
+/// The running compiler's version string (`$RUSTC --version`), e.g.
+/// `rustc 1.100.0 (hash date)`. rustc writes exactly this into every `.rmeta`/`.rlib`
+/// it produces, so it is how [`artifact_built_by`] tells one toolchain's artifacts
+/// from another's. `None` if `rustc --version` could not be run or printed nothing.
+fn rustc_version_string(rustc: &OsString) -> Option<String> {
+    let output = Command::new(rustc).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if version.is_empty() {
+        None
+    } else {
+        Some(version)
+    }
+}
+
+/// Whether the artifact at `rlib` was built by the compiler whose `--version` string
+/// is `version`, found by looking for that string (which rustc embeds near the front
+/// of the metadata) in the file's bytes. Reads the sibling `.rmeta` when present (it
+/// is smaller and carries the string at the very front), else the `.rlib`. `None` if
+/// the file could not be read, so the caller can keep the candidate rather than drop
+/// it on a read error.
+fn artifact_built_by(rlib: &Path, version: &str) -> Option<bool> {
+    let rmeta = rlib.with_extension("rmeta");
+    let file = if rmeta.is_file() {
+        rmeta
+    } else {
+        rlib.to_path_buf()
+    };
+    // The string sits within the first hundreds of bytes of the metadata; a 1 MiB cap
+    // is ample while bounding the read of a large `.rlib`.
+    let bytes = read_head(&file, 1 << 20)?;
+    let needle = version.as_bytes();
+    Some(!needle.is_empty() && bytes.windows(needle.len()).any(|w| w == needle))
+}
+
+/// Reads up to `cap` bytes from the start of `path`. `None` on an I/O error.
+fn read_head(path: &Path, cap: u64) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    Some(buf)
 }
 
 /// Finds the profile root (`target/<profile>`) above the test binary: the parent of
@@ -249,6 +406,150 @@ fn owned_opts(opts: &[Option<&str>]) -> Vec<Option<String>> {
     opts.iter().map(|o| o.map(|s| s.to_string())).collect()
 }
 
+fn owned_strs(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
 fn to_lossy(s: &OsString) -> String {
     s.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    /// A fresh, unique scratch directory for one test.
+    fn tmp_dir() -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("subcrate-ui-resolve-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Writes a `lib<name>-<hash>.rlib` whose bytes embed `version` (padded front and
+    /// back, as a real artifact has the string in the middle), and returns its path.
+    fn make_rlib(dir: &Path, name: &str, hash: &str, version: &str) -> PathBuf {
+        let path = dir.join(format!("lib{}-{}.rlib", name, hash));
+        let mut bytes = b"rust\0\0\0some-prefix".to_vec();
+        bytes.extend_from_slice(version.as_bytes());
+        bytes.extend_from_slice(b"trailing-bytes\0\0");
+        std::fs::write(&path, &bytes).unwrap();
+        path
+    }
+
+    /// Writes a `.rmeta` beside `rlib` embedding `version`.
+    fn add_rmeta(rlib: &Path, version: &str) {
+        let mut bytes = b"rust\0\0\0".to_vec();
+        bytes.extend_from_slice(version.as_bytes());
+        std::fs::write(rlib.with_extension("rmeta"), &bytes).unwrap();
+    }
+
+    fn one(name: &str, paths: Vec<PathBuf>) -> ArtifactIndex {
+        let mut m = BTreeMap::new();
+        m.insert(name.to_string(), paths);
+        m
+    }
+
+    #[test]
+    fn artifact_built_by_reads_the_embedded_version() {
+        let dir = tmp_dir();
+        let rlib = make_rlib(&dir, "foo", "a1b2", "rustc 1.50.0 (abc 2020)");
+        assert_eq!(
+            artifact_built_by(&rlib, "rustc 1.50.0 (abc 2020)"),
+            Some(true)
+        );
+        assert_eq!(
+            artifact_built_by(&rlib, "rustc 1.51.0 (def 2021)"),
+            Some(false)
+        );
+        // A file that cannot be read is `None`, so the caller keeps the candidate.
+        assert_eq!(artifact_built_by(&dir.join("absent.rlib"), "x"), None);
+    }
+
+    #[test]
+    fn artifact_built_by_prefers_the_rmeta_sibling() {
+        let dir = tmp_dir();
+        // The `.rlib` claims one version, the `.rmeta` beside it another; the rmeta
+        // (what rustc actually resolves with) wins.
+        let rlib = make_rlib(&dir, "bar", "c3d4", "rustc 9.9.9 (rlib 2099)");
+        add_rmeta(&rlib, "rustc 1.50.0 (abc 2020)");
+        assert_eq!(
+            artifact_built_by(&rlib, "rustc 1.50.0 (abc 2020)"),
+            Some(true)
+        );
+        assert_eq!(
+            artifact_built_by(&rlib, "rustc 9.9.9 (rlib 2099)"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn resolve_dep_picks_the_current_toolchains_build() {
+        let dir = tmp_dir();
+        let cur = "rustc 1.50.0 (abc 2020)";
+        let other = "rustc 1.49.0 (xyz 2019)";
+        let mine = make_rlib(&dir, "dep", "aaaa", cur);
+        let theirs = make_rlib(&dir, "dep", "bbbb", other);
+        let cands = one("dep", vec![theirs, mine.clone()]);
+        assert_eq!(resolve_dep("dep", &cands, Some(cur)).unwrap(), mine);
+        // An unknown crate gets the "not a dependency" guidance.
+        let err = resolve_dep("absent", &cands, Some(cur)).unwrap_err();
+        assert!(err.contains("could not find a compiled"), "{}", err);
+    }
+
+    #[test]
+    fn resolve_dep_errors_when_only_another_toolchain_is_present() {
+        let dir = tmp_dir();
+        let cur = "rustc 1.50.0 (abc 2020)";
+        let theirs = make_rlib(&dir, "dep", "bbbb", "rustc 1.49.0 (xyz 2019)");
+        let cands = one("dep", vec![theirs]);
+        let err = resolve_dep("dep", &cands, Some(cur)).unwrap_err();
+        assert!(err.contains("different toolchain"), "{}", err);
+    }
+
+    #[test]
+    fn toolchain_mismatch_is_detected_by_code_and_phrase() {
+        // The JSON `code` field of an E0514/E0519 diagnostic.
+        assert!(is_toolchain_mismatch(
+            r#"{"code":{"code":"E0514"},"level":"error"}"#
+        ));
+        // The rendered phrase, for non-JSON output.
+        assert!(is_toolchain_mismatch(
+            "found crate `x` compiled by an incompatible version of rustc"
+        ));
+        // An ordinary diagnostic is not a toolchain mismatch.
+        assert!(!is_toolchain_mismatch(
+            r#"{"code":{"code":"E0308"},"level":"error","message":"mismatched types"}"#
+        ));
+        // A case whose *source* merely mentions E0514 (echoed in a diagnostic) is not a
+        // mismatch: only the diagnostic's own `code` counts.
+        assert!(!is_toolchain_mismatch(
+            r#"{"code":{"code":"E0308"},"rendered":"error[E0308]\n3 | let s = \"E0514\";\n"}"#
+        ));
+    }
+
+    #[test]
+    fn resolve_dep_takes_a_build_for_this_toolchain_over_a_newer_foreign_one() {
+        // Two builds for the current toolchain resolve without error (no ambiguity
+        // failure), returning one of them.
+        let dir = tmp_dir();
+        let cur = "rustc 1.50.0 (abc 2020)";
+        let a = make_rlib(&dir, "dep", "aaaa", cur);
+        let b = make_rlib(&dir, "dep", "cccc", cur);
+        let cands = one("dep", vec![a.clone(), b.clone()]);
+        let got = resolve_dep("dep", &cands, Some(cur)).unwrap();
+        assert!(got == a || got == b, "got {}", got.display());
+
+        // The toolchain filter beats recency: a foreign build written *later* must not
+        // win over this toolchain's older one (here only `mine` survives the filter).
+        let dir2 = tmp_dir();
+        let mine = make_rlib(&dir2, "dep", "aaaa", cur);
+        let theirs = make_rlib(&dir2, "dep", "cccc", "rustc 1.49.0 (xyz 2019)");
+        let cands = one("dep", vec![mine.clone(), theirs]);
+        assert_eq!(resolve_dep("dep", &cands, Some(cur)).unwrap(), mine);
+    }
 }

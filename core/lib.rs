@@ -54,6 +54,15 @@ pub const INTERNAL_PREFIX: &str = "__subcrate_";
 ///   warning's rendered text must contain that string.
 /// * `should_spanned = "…"` — some diagnostic must underline source code equal to
 ///   this string once whitespace is removed from both sides. (A value is required.)
+/// * `should_not_error = "…"` / `should_not_warn = "…"` — the *negatives*: no error
+///   (resp. warning) diagnostic may contain the string. (A value is required.)
+/// * `should_not_spanned = "…"` — no diagnostic may underline code equal to this
+///   string. (A value is required.)
+/// * `error_count = N` / `warn_count = N` — the subcrate must emit *exactly* `N`
+///   error (resp. warning) diagnostics, rustc's "aborting due to …" / "N warnings
+///   emitted" summary line not counted. `error_count = 0` means it must compile with
+///   no errors; any positive `error_count` makes it expected to fail, like
+///   `should_error`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Args {
     /// Compile the module as a `proc-macro` crate rather than an ordinary
@@ -97,6 +106,23 @@ pub struct UiExpectations {
     pub should_warns: Vec<Option<String>>,
     /// Code a diagnostic must underline, compared with whitespace removed.
     pub should_spanned: Vec<String>,
+    /// One entry per `should_not_error = "…"`: the check fails if *any* error
+    /// diagnostic's text contains the string (the negative of `should_error`).
+    pub should_not_errors: Vec<String>,
+    /// One entry per `should_not_warn = "…"`: the check fails if *any* warning
+    /// diagnostic's text contains the string (the negative of `should_warn`).
+    pub should_not_warns: Vec<String>,
+    /// One entry per `should_not_spanned = "…"`: the check fails if *any*
+    /// diagnostic underlines code equal to the string, whitespace ignored (the
+    /// negative of `should_spanned`).
+    pub should_not_spanned: Vec<String>,
+    /// `error_count = N`: require exactly `N` error diagnostics (rustc's "aborting
+    /// due to …" summary excluded). `Some(0)` means "no errors", any `Some(n > 0)`
+    /// makes the subcrate expected to fail.
+    pub error_count: Option<usize>,
+    /// `warn_count = N`: require exactly `N` warning diagnostics (rustc's "N
+    /// warnings emitted" summary excluded).
+    pub warn_count: Option<usize>,
 }
 
 impl UiExpectations {
@@ -105,12 +131,17 @@ impl UiExpectations {
         !self.should_errors.is_empty()
             || !self.should_warns.is_empty()
             || !self.should_spanned.is_empty()
+            || !self.should_not_errors.is_empty()
+            || !self.should_not_warns.is_empty()
+            || !self.should_not_spanned.is_empty()
+            || self.error_count.is_some()
+            || self.warn_count.is_some()
     }
 
-    /// Whether the subcrate is expected to fail to compile (any `should_error`),
-    /// so it produces no artifact.
+    /// Whether the subcrate is expected to fail to compile (any `should_error`, or
+    /// a positive `error_count`), so it produces no artifact.
     pub fn expects_error(&self) -> bool {
-        !self.should_errors.is_empty()
+        !self.should_errors.is_empty() || matches!(self.error_count, Some(n) if n > 0)
     }
 
     /// A stable textual form folded into the internal crate name (see
@@ -118,10 +149,15 @@ impl UiExpectations {
     /// occurrence.
     fn fingerprint(&self) -> String {
         format!(
-            "e:{}|w:{}|s:{}",
+            "e:{}|w:{}|s:{}|ne:{}|nw:{}|ns:{}|ec:{}|wc:{}",
             fingerprint_opts(&self.should_errors),
             fingerprint_opts(&self.should_warns),
             self.should_spanned.join("\u{1f}"),
+            self.should_not_errors.join("\u{1f}"),
+            self.should_not_warns.join("\u{1f}"),
+            self.should_not_spanned.join("\u{1f}"),
+            self.error_count.map_or(String::new(), |n| n.to_string()),
+            self.warn_count.map_or(String::new(), |n| n.to_string()),
         )
     }
 }
@@ -219,6 +255,17 @@ impl Parse for Args {
                             "`should_spanned` needs the code to match: \
                              `should_spanned = \"…\"`",
                         ));
+                    } else if path.is_ident("should_not_error")
+                        || path.is_ident("should_not_warn")
+                        || path.is_ident("should_not_spanned")
+                        || path.is_ident("error_count")
+                        || path.is_ident("warn_count")
+                    {
+                        let key = path.get_ident().map(|i| i.to_string()).unwrap_or_default();
+                        return Err(syn::Error::new_spanned(
+                            path,
+                            format!("`{0}` needs a value: `{0} = …`", key),
+                        ));
                     } else {
                         args.deps.push(parse_dependency(None, path)?);
                     }
@@ -242,6 +289,19 @@ impl Parse for Args {
                                     "`proc_macro` is reserved and cannot name a dependency",
                                 ));
                             }
+                            // The negatives are assertions, not dependencies: a path
+                            // value is a mistake, not a rename, so require the string
+                            // form rather than silently taking `should_not_error = foo`
+                            // as a dependency aliased `should_not_error`.
+                            if matches!(
+                                key.as_str(),
+                                "should_not_error" | "should_not_warn" | "should_not_spanned"
+                            ) {
+                                return Err(syn::Error::new_spanned(
+                                    path,
+                                    format!("`{0}` needs a string value: `{0} = \"…\"`", key),
+                                ));
+                            }
                             args.deps.push(parse_dependency(Some(key), target)?);
                         }
                         _ if key == "proc_macro" => args.proc_macro = parse_bool(value)?,
@@ -255,6 +315,22 @@ impl Parse for Args {
                         _ if key == "should_spanned" => {
                             args.ui.should_spanned.push(parse_string(value)?)
                         }
+                        _ if key == "should_not_error" => args
+                            .ui
+                            .should_not_errors
+                            .push(parse_nonempty_string(value, "should_not_error")?),
+                        _ if key == "should_not_warn" => args
+                            .ui
+                            .should_not_warns
+                            .push(parse_nonempty_string(value, "should_not_warn")?),
+                        _ if key == "should_not_spanned" => args
+                            .ui
+                            .should_not_spanned
+                            .push(parse_nonempty_string(value, "should_not_spanned")?),
+                        _ if key == "error_count" => {
+                            args.ui.error_count = Some(parse_usize(value)?)
+                        }
+                        _ if key == "warn_count" => args.ui.warn_count = Some(parse_usize(value)?),
                         _ => return Err(unknown_argument(path)),
                     }
                 }
@@ -270,8 +346,9 @@ fn unknown_argument(path: &syn::Path) -> syn::Error {
         path,
         "unknown `#[subcrate]` argument (expected `proc_macro`, `edition = \"…\"`, a \
          dependency: `path::to::subcrate`, `::crate_name`, or either with an `alias = `, or a \
-         UI-test assertion: `should_error`, `should_warn` (each optionally `= \"…\"`), or \
-         `should_spanned = \"…\"`)",
+         UI-test assertion: `should_error`, `should_warn` (each optionally `= \"…\"`), \
+         `should_spanned = \"…\"`, `should_not_error`/`should_not_warn`/`should_not_spanned = \
+         \"…\"`, or `error_count`/`warn_count = N`)",
     )
 }
 
@@ -340,6 +417,34 @@ fn parse_string(expr: &Expr) -> syn::Result<String> {
         Ok(s.value())
     } else {
         Err(syn::Error::new_spanned(expr, "expected a string literal"))
+    }
+}
+
+/// Parses a string literal that must not be empty — for the negative assertions
+/// (`should_not_error = "…"` etc.), which are pointless or degenerate without text
+/// (an empty needle is contained in every message, so it would always "match").
+fn parse_nonempty_string(expr: &Expr, key: &str) -> syn::Result<String> {
+    let value = parse_string(expr)?;
+    if value.is_empty() {
+        return Err(syn::Error::new_spanned(
+            expr,
+            format!("`{}` needs a non-empty string", key),
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_usize(expr: &Expr) -> syn::Result<usize> {
+    if let Expr::Lit(ExprLit {
+        lit: Lit::Int(i), ..
+    }) = expr
+    {
+        i.base10_parse::<usize>()
+    } else {
+        Err(syn::Error::new_spanned(
+            expr,
+            "expected a non-negative integer literal",
+        ))
     }
 }
 

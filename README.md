@@ -197,10 +197,18 @@ or more of these and the build helper checks `rustc`'s diagnostics:
   warning whose text contains that string.
 - `should_spanned = "…"` — some diagnostic must underline this code (compared with
   whitespace removed).
+- `should_not_error = "…"` / `should_not_warn = "…"` — the negatives: *no* error
+  (resp. warning) may contain the string.
+- `should_not_spanned = "…"` — no diagnostic may underline this code.
+- `error_count = N` / `warn_count = N` — exactly `N` error (resp. warning)
+  diagnostics, not counting rustc's "aborting due to …" / "N warnings emitted" tally.
+  `error_count = 0` means it must compile; any positive `error_count` makes it
+  expected to fail, like `should_error`.
 
 Each may be repeated, and **every one must hold** — they are combined with AND. For
 example, two `should_error = "…"` require an error for *each* string (not just one
-of them).
+of them), and `should_error = "…", error_count = 1` requires that error to be the
+only one.
 
 ```rust ignore
 #[subcrate(should_error = "cannot find value", should_spanned = "nope")]
