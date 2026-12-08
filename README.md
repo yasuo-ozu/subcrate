@@ -224,6 +224,27 @@ forwarded as build warnings. A UI-test subcrate is compiled with its lints cappe
 `warn`, so a `should_warn` keeps working even when the rest of the build runs under
 `-D warnings` (which would otherwise turn the warning into a hard error).
 
+**Without a build script.** A `should_error` subcrate is never linked, so it needs
+no `build::compile`. When the package has no `build.rs` — `subcrate` is only a
+dev-dependency, carrying the `build` feature for the harness —
+
+```toml
+[dev-dependencies]
+subcrate = { version = "0.3", default-features = false, features = ["build"] }
+```
+
+each `should_error` case (or any positive `error_count`) instead expands to a
+`#[test]` that compiles its body with `rustc` when the test runs and checks the
+diagnostics the same way, through the test-time harness [`subcrate::ui`]. A
+compile-fail suite then puts nothing in `[build-dependencies]` and nothing in a
+consumer's dependency graph, and reports each case as its own test. The case can
+still link any crate it names with `::name`, as long as that crate is a dependency
+of the test crate too (a dev-dependency is fine). Cases that must *compile* —
+`should_warn`/`should_spanned` only, or any subcrate linked for real — still need
+the build script.
+
+[`subcrate::ui`]: https://docs.rs/subcrate/latest/subcrate/ui/index.html
+
 Because the checks run at build time rather than from a separate test, a warm
 re-run with nothing changed is several times quicker than [`trybuild`] on the same
 compile-fail cases; a bulk rebuild edges ahead too, a single-case edit is about
