@@ -671,6 +671,21 @@ impl Config {
         owner_linked: &[bool],
     ) -> Result<Vec<ExternDep>, Error> {
         let sub = &subcrates[ix];
+        // The anchors for this subcrate: the metadata of the crates it links that Cargo
+        // built exactly once. When another crate it links was built more than once (host
+        // and target), the build to link is the one an anchor was itself built against
+        // (see `select_build`), found by searching the anchor for that build's `-<hash>`.
+        let mut anchors: Vec<PathBuf> = Vec::new();
+        for link in links {
+            let anchor = match &link.target {
+                LinkTarget::External(name) => self.anchor_file(self.deps_of(sub), name),
+                LinkTarget::Owner => self.anchor_file(&self.owner_deps, &self.owner_crate_name()),
+                LinkTarget::Subcrate(_) => None,
+            };
+            if let Some(path) = anchor {
+                anchors.push(path);
+            }
+        }
         let mut deps = Vec::new();
         for link in links {
             match &link.target {
@@ -695,7 +710,7 @@ impl Config {
                     });
                 }
                 LinkTarget::External(name) => {
-                    deps.push(self.external_dep(sub, name, &link.alias)?);
+                    deps.push(self.external_dep(sub, name, &link.alias, &anchors)?);
                 }
                 LinkTarget::Owner => {
                     self.check_owner_use(sub)?;
@@ -705,6 +720,7 @@ impl Config {
                         sub,
                         &self.owner_crate_name(),
                         &link.alias,
+                        &anchors,
                     )?);
                 }
             }
@@ -766,31 +782,66 @@ impl Config {
     }
 
     /// The link to the crate `name`, from the build that serves `sub` ([`Self::deps_of`]).
-    fn external_dep(&self, sub: &Subcrate, name: &str, alias: &str) -> Result<ExternDep, Error> {
-        self.external_dep_from(self.deps_of(sub), sub, name, alias)
+    fn external_dep(
+        &self,
+        sub: &Subcrate,
+        name: &str,
+        alias: &str,
+        anchors: &[PathBuf],
+    ) -> Result<ExternDep, Error> {
+        self.external_dep_from(self.deps_of(sub), sub, name, alias, anchors)
     }
 
-    /// The link to the crate `name` among `owner_deps`, seen as `alias` by `sub`.
+    /// The `OwnerCrate` the `::name` dependency stands for among `owner_deps`, with the
+    /// library crate name it resolves to. `name` is what the author wrote, not
+    /// necessarily the library crate it stands for (a dependency may be renamed), nor
+    /// the only version of it Cargo built.
+    fn resolve_crate<'a>(
+        &self,
+        owner_deps: &'a OwnerDeps,
+        name: &'a str,
+    ) -> Option<(&'a str, &'a OwnerCrate)> {
+        let external = owner_deps.externals.get(name);
+        let crate_name = external.map_or(name, |external| external.crate_name.as_str());
+        let krate = external
+            .and_then(|external| external.version.as_ref())
+            .and_then(|version| {
+                owner_deps
+                    .versions
+                    .get(&(crate_name.to_string(), version.clone()))
+            })
+            .or_else(|| owner_deps.crates.get(crate_name))?;
+        Some((crate_name, krate))
+    }
+
+    /// The anchor file (the `.rmeta`, else the `.rlib`) for `name` among `owner_deps`
+    /// when Cargo built it exactly once — then what it links is unambiguous, so it can
+    /// pin an ambiguous crate it depends on. `None` when `name` was not built, or was
+    /// built more than once (it is then itself a crate that has to be pinned, and
+    /// anchors nothing).
+    fn anchor_file(&self, owner_deps: &OwnerDeps, name: &str) -> Option<PathBuf> {
+        let (_, krate) = self.resolve_crate(owner_deps, name)?;
+        match krate.linkable().as_slice() {
+            [only] => only.rmeta.clone().or_else(|| only.rlib.clone()),
+            _ => None,
+        }
+    }
+
+    /// The link to the crate `name` among `owner_deps`, seen as `alias` by `sub`, using
+    /// `anchors` (the metadata of the crates `sub` also links) to pick the build when
+    /// Cargo built `name` more than once.
     fn external_dep_from(
         &self,
         owner_deps: &OwnerDeps,
         sub: &Subcrate,
         name: &str,
         alias: &str,
+        anchors: &[PathBuf],
     ) -> Result<ExternDep, Error> {
-        // `name` is what the subcrate's author wrote, which is not necessarily the
-        // library crate it stands for (a dependency may be renamed), nor the only
-        // version of that crate Cargo built.
-        let external = owner_deps.externals.get(name);
-        let crate_name = external.map_or(name, |external| external.crate_name.as_str());
-        let krate = external
-            .and_then(|external| external.version.as_ref())
-            .and_then(|version| {
-                let key = (crate_name.to_string(), version.clone());
-                owner_deps.versions.get(&key)
-            })
-            .or_else(|| owner_deps.crates.get(crate_name))
-            .filter(|krate| krate.rlib.is_some())
+        let (crate_name, builds) = self
+            .resolve_crate(owner_deps, name)
+            .map(|(crate_name, krate)| (crate_name, krate.linkable()))
+            .filter(|(_, builds)| !builds.is_empty())
             .ok_or_else(|| {
                 Error::new(format!(
                     "subcrate `{}` depends on `::{}`, but building it produced no library \
@@ -799,27 +850,19 @@ impl Config {
                     name
                 ))
             })?;
-        // Under resolver 2 a crate can be built more than once with different
-        // features; refuse to guess which build the subcrate meant.
-        if let Some(other) = &krate.conflict {
-            return Err(Error::new(format!(
-                "subcrate `{}` depends on `::{}`, but Cargo built it more than once with \
-                 incompatible features — [{}] and [{}], neither a superset of the other — so \
-                 which build to link is ambiguous. This happens under resolver 2 when a crate's \
-                 features differ between the normal and build-dependency graphs; use \
-                 `resolver = \"1\"`, or arrange for it to be built once.",
-                sub.display_name(),
-                name,
-                krate.features.join(", "),
-                other.join(", "),
-            )));
-        }
+        // Under resolver 2 a crate can be built more than once in one run (host and
+        // target, or different features). Pick the build an anchor was itself built
+        // against; refuse to guess when none does.
+        let build = match builds.as_slice() {
+            [only] => *only,
+            many => self.select_build(sub, name, crate_name, many, anchors)?,
+        };
         // Cargo pipelines compilation: the rlib alone has only a metadata stub, so
         // the real `.rmeta` has to be named as well.
-        let paths = krate
+        let paths = build
             .rlib
             .iter()
-            .chain(krate.rmeta.iter())
+            .chain(build.rmeta.iter())
             .cloned()
             .collect();
         Ok(ExternDep {
@@ -828,6 +871,51 @@ impl Config {
             paths,
             owner_linked: true,
         })
+    }
+
+    /// Picks which of several builds of `crate_name` the subcrate `sub` must link, from
+    /// the `anchors` — the crates `sub` also links that were built against one of them.
+    /// Errors, listing the builds, when the anchors do not single one out (so a wrong
+    /// build is never linked silently).
+    fn select_build<'a>(
+        &self,
+        sub: &Subcrate,
+        name: &str,
+        crate_name: &str,
+        builds: &[&'a OwnerBuild],
+        anchors: &[PathBuf],
+    ) -> Result<&'a OwnerBuild, Error> {
+        if let Some(build) =
+            select_by_anchor(builds, anchors, |b| build_hash(&b.rlib, &b.rmeta)).copied()
+        {
+            return Ok(build);
+        }
+        let listed: Vec<String> = builds
+            .iter()
+            .map(|b| {
+                let hash = build_hash(&b.rlib, &b.rmeta).unwrap_or_else(|| "?".to_string());
+                if b.features.is_empty() {
+                    hash
+                } else {
+                    format!("{} [{}]", hash, b.features.join(", "))
+                }
+            })
+            .collect();
+        Err(Error::new(format!(
+            "subcrate `{}` depends on `::{}`, but Cargo built `{}` more than once in this run \
+             — most often once for the target and once on the host, for a proc-macro or a build \
+             script — and nothing else this subcrate links identifies which build it needs, so \
+             the choice is ambiguous ({}). Also name a crate that itself depends on `{}` (for \
+             example one whose values you pass to it) so the right build can be matched, or \
+             arrange for `{}` to be built once (`resolver = \"1\"`, or the same features on both \
+             sides).",
+            sub.display_name(),
+            name,
+            crate_name,
+            listed.join("; "),
+            name,
+            crate_name,
+        )))
     }
 
     /// Builds the crates the `wanted` subcrates take from the owner — crates the
@@ -1277,14 +1365,14 @@ impl Config {
         // it is then being compiled on another job, so the wait is bounded by that
         // compile, never a deadlock.
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (rlibs, dirs) = loop {
-            let (rlibs, dirs) = scan_build_artifacts(&base);
+        let (grouped, dirs) = loop {
+            let (grouped, dirs) = scan_build_artifacts_grouped(&base);
             let missing = crates
                 .values()
                 .map(|external| external.crate_name.as_str())
-                .find(|name| !rlibs.contains_key(*name));
+                .find(|name| !grouped.contains_key(*name));
             match missing {
-                None => break (rlibs, dirs),
+                None => break (grouped, dirs),
                 Some(name) if Instant::now() >= deadline => {
                     return Err(Error::new(format!(
                         "could not find the owner dependency `{}` under `{}`: it is linked from \
@@ -1302,14 +1390,20 @@ impl Config {
             ..OwnerDeps::default()
         };
         for external in crates.values() {
-            let rlib = rlibs[&external.crate_name].clone();
-            let rmeta = rlib.with_extension("rmeta");
-            let krate = OwnerCrate {
-                rmeta: rmeta.is_file().then(|| rmeta),
-                rlib: Some(rlib),
-                features: Vec::new(),
-                conflict: None,
-            };
+            // Keep every build the enclosing pass produced; which one a subcrate links
+            // is chosen by its anchors (see `select_build`), not by taking the newest.
+            let builds = grouped[&external.crate_name]
+                .iter()
+                .map(|rlib| {
+                    let rmeta = rlib.with_extension("rmeta");
+                    OwnerBuild {
+                        rmeta: rmeta.is_file().then(|| rmeta),
+                        rlib: Some(rlib.clone()),
+                        features: Vec::new(),
+                    }
+                })
+                .collect();
+            let krate = OwnerCrate { builds };
             deps.crates
                 .insert(external.crate_name.clone(), krate.clone());
             if let Some(version) = &external.version {
@@ -5467,19 +5561,67 @@ struct OwnerDeps {
     sources: BTreeSet<PathBuf>,
 }
 
-/// The artifacts of one crate built by Cargo.
+/// The artifacts of one crate built by Cargo — every build of it, not just one.
+///
+/// Under resolver 2 one version of a crate is built more than once in a single
+/// `cargo` run: most often once for the target and once on the host, when a
+/// proc-macro or a build script pulls the same crate onto the host side (its
+/// `build-override` profile and host feature selection give it a different
+/// `-<hash>`). A subcrate must link the *target* build, or a type it shares with
+/// another target crate — reached through a transitive dependency built against a
+/// different copy — fails to match (E0277, "multiple versions of crate `…`"). Which
+/// build that is cannot be told from the builds alone (same package, same version,
+/// same compiler), so it is chosen by what an *anchor* crate the subcrate also links
+/// was itself built against (see [`Config::select_build`]); the host build is never
+/// guessed at by recency or feature count.
 #[derive(Debug, Clone, Default)]
 struct OwnerCrate {
+    /// Every build Cargo reported for this crate, in the order first seen. Builds
+    /// with a linkable `rlib` are the candidates [`Config::select_build`] chooses
+    /// among.
+    builds: Vec<OwnerBuild>,
+}
+
+/// One build of a crate: its library artifacts and the features it was built with.
+#[derive(Debug, Clone, Default)]
+struct OwnerBuild {
     rlib: Option<PathBuf>,
     rmeta: Option<PathBuf>,
-    /// The features of the build `rlib`/`rmeta` come from. Under resolver 2 one
-    /// version can be built more than once with different features; the build kept
-    /// is the one whose feature set is a superset of the others' (see `merge_build`).
+    /// The features this build was compiled with (empty from older Cargo, which does
+    /// not report them — there is then only ever one build). Used only to describe the
+    /// candidates when the choice is reported as ambiguous.
     features: Vec<String>,
-    /// The features of another build whose set is neither a subset nor a superset
-    /// of `features`. When set, which build to link is ambiguous, and linking this
-    /// crate is an error rather than a silent wrong choice.
-    conflict: Option<Vec<String>>,
+}
+
+impl OwnerCrate {
+    /// A crate with a single build, for tests that stand in for one artifact on disk.
+    #[cfg(test)]
+    fn single(rlib: Option<PathBuf>, rmeta: Option<PathBuf>) -> Self {
+        OwnerCrate {
+            builds: vec![OwnerBuild {
+                rlib,
+                rmeta,
+                features: Vec::new(),
+            }],
+        }
+    }
+
+    /// The first build's rlib, for tests that expect a crate built once.
+    #[cfg(test)]
+    fn rlib(&self) -> Option<&Path> {
+        self.builds.first().and_then(|b| b.rlib.as_deref())
+    }
+
+    /// The first build's rmeta, for tests that expect a crate built once.
+    #[cfg(test)]
+    fn rmeta(&self) -> Option<&Path> {
+        self.builds.first().and_then(|b| b.rmeta.as_deref())
+    }
+
+    /// The builds of this crate that produced a linkable `rlib`.
+    fn linkable(&self) -> Vec<&OwnerBuild> {
+        self.builds.iter().filter(|b| b.rlib.is_some()).collect()
+    }
 }
 
 /// The crate behind a `::name` that a subcrate uses.
@@ -5492,32 +5634,17 @@ struct ExternalCrate {
     version: Option<String>,
 }
 
-/// Scans the build-output tree under `base` for library artifacts, for a nested run
-/// reusing the enclosing build's copies (see [`Config::owner_deps_from_enclosing`]).
-/// Returns the newest `lib<crate>-<hash>.rlib` by crate name, and every directory
-/// holding an artifact (the `-L` search paths for those crates' own dependencies).
+/// Scans the build-output tree under `base` and keeps *every* `lib<crate>-<hash>.rlib`
+/// found for each crate name (newest first), along with every directory holding an
+/// artifact (the `-L` search paths for those crates' own dependencies).
 ///
 /// It walks rather than reads one fixed directory because Cargo's layout varies: a
-/// stable toolchain puts a crate's own file in `deps/lib<crate>-<hash>.rlib`, a
-/// recent nightly under `build/<pkg>/<hash>/out/`. The crate name runs up to the
-/// last `-` (a crate name has no `-`, a hash is hex); should several builds of one
-/// crate be left over, the newest is the one Cargo's own linking would pick.
-pub(crate) fn scan_build_artifacts(base: &Path) -> (BTreeMap<String, PathBuf>, BTreeSet<PathBuf>) {
-    let (grouped, dirs) = scan_build_artifacts_grouped(base);
-    // The candidates come back newest-first, so the first is the newest build.
-    let newest = grouped
-        .into_iter()
-        .filter_map(|(name, paths)| paths.into_iter().next().map(|path| (name, path)))
-        .collect();
-    (newest, dirs)
-}
-
-/// Like [`scan_build_artifacts`] but keeps *every* `lib<crate>-<hash>.rlib` found for
-/// each crate name (newest first), not just the newest. The test-time harness
-/// ([`crate::ui`]) needs them all so it can pick the one built by the current
-/// toolchain, rather than silently linking whichever is newest — which, with several
-/// toolchains sharing one target directory, may be another compiler's and fail with
-/// `E0514`.
+/// stable toolchain puts a crate's own file in `deps/lib<crate>-<hash>.rlib`, a recent
+/// nightly under `build/<pkg>/<hash>/out/`. The crate name runs up to the last `-` (a
+/// crate name has no `-`, a hash is hex). Callers keep every build because one crate can
+/// be built more than once in a run — a different toolchain's (which fails with
+/// `E0514`), or the host's next to the target's (issue #10) — and which to link is
+/// chosen deliberately, not by taking the newest.
 pub(crate) fn scan_build_artifacts_grouped(
     base: &Path,
 ) -> (BTreeMap<String, Vec<PathBuf>>, BTreeSet<PathBuf>) {
@@ -5712,60 +5839,122 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
 }
 
 impl OwnerCrate {
-    /// Points the rlib to the one next to the rmeta, if there is one. For the crates
-    /// asked for, Cargo reports the rlib under the name it links the crate to
+    /// Points each build's rlib to the one next to its rmeta, if there is one. For the
+    /// crates asked for, Cargo reports the rlib under the name it links the crate to
     /// (`target/debug/libdup.rlib`), which belongs to no one crate: two packages of
     /// one name (two versions of `dup`) are linked to the same name, as are the same
     /// package built by two compilers. The file next to the rmeta
     /// (`target/debug/deps/libdup-<hash>.rlib`) is the crate's own.
     fn prefer_hashed_rlib(&mut self) {
-        let own = self
-            .rmeta
-            .as_ref()
-            .map(|rmeta| rmeta.with_extension("rlib"));
-        if let Some(own) = own.filter(|own| own.is_file()) {
-            self.rlib = Some(own);
+        for build in &mut self.builds {
+            let own = build
+                .rmeta
+                .as_ref()
+                .map(|rmeta| rmeta.with_extension("rlib"));
+            if let Some(own) = own.filter(|own| own.is_file()) {
+                build.rlib = Some(own);
+            }
         }
     }
 }
 
-/// Merges one build of a crate into `slot`, keeping the build whose feature set is
-/// a superset. Under resolver 2 one version can be built more than once with
-/// different features; the subcrate must link the build that has the features it
-/// needs. The build with the most features (a superset of the others') is safe:
-/// whatever any build offers, it offers too. If two builds' feature sets are
-/// incomparable — neither contains the other — the choice is genuinely ambiguous,
-/// so `slot` keeps one and records the other in `conflict`, and linking the crate
-/// reports it rather than picking the wrong one silently.
+/// Merges one build of a crate into `slot`, keeping a build for each *distinct feature
+/// set*. Under resolver 2 one version can be built more than once; which build a
+/// subcrate links is decided later from what it links the crate alongside
+/// ([`Config::select_build`]), so builds that differ are kept rather than one chosen
+/// here by a guess (the old "feature superset wins", which silently linked the host
+/// build in issue #10, is gone).
+///
+/// Builds with an *equal* feature set are folded into one: that covers the two messages
+/// of a single build — Cargo pipelines the rmeta ahead of the rlib — and also two
+/// interchangeable builds of one version with the same features (for example the host's
+/// and the target's copies in a cross build, either of which a subcrate on that side can
+/// link). Only a genuine feature *difference* — the mark of the host/target split that
+/// matters (issue #10) — makes a separate candidate.
 fn merge_build(
     slot: &mut OwnerCrate,
     rlib: Option<PathBuf>,
     rmeta: Option<PathBuf>,
     features: &[String],
 ) {
-    if slot.rlib.is_none() && slot.rmeta.is_none() {
-        slot.rlib = rlib;
-        slot.rmeta = rmeta;
-        slot.features = features.to_vec();
-        return;
+    for build in &mut slot.builds {
+        if build.features.as_slice() == features {
+            build.rlib = build.rlib.take().or(rlib);
+            build.rmeta = build.rmeta.take().or(rmeta);
+            return;
+        }
     }
-    let current: BTreeSet<&str> = slot.features.iter().map(String::as_str).collect();
-    let incoming: BTreeSet<&str> = features.iter().map(String::as_str).collect();
-    if incoming == current {
-        // The same build, reported across two messages (pipelining emits the rmeta
-        // before the rlib): fill in whichever this message carries.
-        slot.rlib = slot.rlib.take().or(rlib);
-        slot.rmeta = slot.rmeta.take().or(rmeta);
-    } else if incoming.is_superset(&current) {
-        // Strictly more features: prefer this build. A conflict seen earlier stays
-        // recorded (ambiguity, once found, is reported conservatively).
-        slot.rlib = rlib;
-        slot.rmeta = rmeta;
-        slot.features = features.to_vec();
-    } else if current.is_superset(&incoming) {
-        // The build already kept has every feature this one does: keep it.
-    } else if slot.conflict.is_none() {
-        slot.conflict = Some(features.to_vec());
+    slot.builds.push(OwnerBuild {
+        rlib,
+        rmeta,
+        features: features.to_vec(),
+    });
+}
+
+/// The `-<hash>` an artifact's filename ends with (`lib<crate>-<hash>.rlib`), which
+/// names the one build it belongs to. Prefers the rmeta: Cargo may report an rlib
+/// under the uplifted, hashless `lib<crate>.rlib`, while the rmeta keeps the hash.
+fn build_hash(rlib: &Option<PathBuf>, rmeta: &Option<PathBuf>) -> Option<String> {
+    rmeta
+        .as_ref()
+        .and_then(|p| artifact_hash(p))
+        .or_else(|| rlib.as_ref().and_then(|p| artifact_hash(p)))
+}
+
+/// The metadata hash in an artifact filename `lib<crate>-<hash>.(rlib|rmeta)`: the hex
+/// part after the last `-` of the file stem. `None` if the name carries no such hash
+/// (an uplifted `lib<crate>.rlib`, or anything that is not a `lib…` artifact).
+pub(crate) fn artifact_hash(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let stem = stem.strip_prefix("lib").unwrap_or(stem);
+    let cut = stem.rfind('-')?;
+    let hash = &stem[cut + 1..];
+    if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        None
+    } else {
+        Some(hash.to_string())
+    }
+}
+
+/// Whether `path`'s bytes contain `needle`. Used to tell whether an anchor crate's
+/// metadata records linking a dependency built with a given `-<hash>`: rustc writes
+/// each dependency's hash into the dependent's `.rmeta`. Reads the whole file (crate
+/// metadata is small, and the dependency table sits near its end); `false` if it
+/// cannot be read or `needle` is empty.
+pub(crate) fn file_contains(path: &Path, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    match std::fs::read(path) {
+        Ok(bytes) => bytes.windows(needle.len()).any(|w| w == needle),
+        Err(_) => false,
+    }
+}
+
+/// Picks the build of a crate (among `builds`, all for the running toolchain) that an
+/// *anchor* records linking: for each build, its `-<hash>` is searched for in the
+/// anchor files (the `.rmeta`/`.rlib` of crates linked alongside it). Returns the one
+/// build so recorded, or `None` when none or more than one is — i.e. when the anchors
+/// do not single out one build, so the caller must report the ambiguity rather than
+/// guess.
+pub(crate) fn select_by_anchor<'a, T, F>(
+    builds: &'a [T],
+    anchors: &[PathBuf],
+    hash_of: F,
+) -> Option<&'a T>
+where
+    F: Fn(&T) -> Option<String>,
+{
+    let mut matched = builds.iter().filter(|build| match hash_of(build) {
+        Some(hash) => anchors
+            .iter()
+            .any(|anchor| file_contains(anchor, hash.as_bytes())),
+        None => false,
+    });
+    let first = matched.next()?;
+    match matched.next() {
+        None => Some(first),
+        Some(_) => None,
     }
 }
 
@@ -6838,11 +7027,10 @@ mod tests {
         let mut deps = OwnerDeps::default();
         deps.crates.insert(
             "leaf".to_string(),
-            OwnerCrate {
-                rlib: Some(PathBuf::from("t/debug/libleaf.rlib")),
-                rmeta: Some(PathBuf::from("t/debug/build/leaf/h/out/libleaf-h.rmeta")),
-                ..OwnerCrate::default()
-            },
+            OwnerCrate::single(
+                Some(PathBuf::from("t/debug/libleaf.rlib")),
+                Some(PathBuf::from("t/debug/build/leaf/h/out/libleaf-h.rmeta")),
+            ),
         );
         deps.lib_dirs.insert(PathBuf::from("t/debug"));
         deps.lib_dirs
@@ -6919,14 +7107,16 @@ mod tests {
         config.owner_deps = external_artifacts();
         let mut host = external_artifacts();
         for krate in host.crates.values_mut() {
-            krate.rlib = krate
-                .rlib
-                .take()
-                .map(|rlib| PathBuf::from("host").join(rlib));
-            krate.rmeta = krate
-                .rmeta
-                .take()
-                .map(|rmeta| PathBuf::from("host").join(rmeta));
+            for build in &mut krate.builds {
+                build.rlib = build
+                    .rlib
+                    .take()
+                    .map(|rlib| PathBuf::from("host").join(rlib));
+                build.rmeta = build
+                    .rmeta
+                    .take()
+                    .map(|rmeta| PathBuf::from("host").join(rmeta));
+            }
         }
         host.lib_dirs = [PathBuf::from("host/deps")].into_iter().collect();
         config.host_deps = host;
@@ -9235,21 +9425,18 @@ name = \"last\"
         let deps = parse_artifacts(&stdout);
 
         let serde = &deps.crates["serde"];
+        assert_eq!(serde.rlib(), Some(Path::new("/t/debug/libserde.rlib")));
         assert_eq!(
-            serde.rlib.as_deref(),
-            Some(Path::new("/t/debug/libserde.rlib"))
-        );
-        assert_eq!(
-            serde.rmeta.as_deref(),
+            serde.rmeta(),
             Some(Path::new("/t/debug/build/serde/ab/out/libserde-ab.rmeta"))
         );
         let leaf = &deps.crates["leaf"];
         assert_eq!(
-            leaf.rlib.as_deref(),
+            leaf.rlib(),
             Some(Path::new("/t/debug/deps/libleaf-cd.rlib"))
         );
         assert_eq!(
-            leaf.rmeta.as_deref(),
+            leaf.rmeta(),
             Some(Path::new("/t/debug/deps/libleaf-cd.rmeta"))
         );
         assert_eq!(deps.crates.len(), 2);
@@ -9283,10 +9470,12 @@ name = \"last\"
     }
 
     #[test]
-    fn a_feature_superset_build_is_preferred() {
+    fn builds_with_differing_features_are_kept() {
         let key = ("syn".to_string(), "2.0.0".to_string());
-        // `[parsing, full]` is a superset of `[parsing]`, so it is the one kept —
-        // whichever order Cargo reported the two builds in.
+        // Two builds of one version with different features: both are kept, whichever
+        // order Cargo reported them in — the superset is no longer the only one kept.
+        // Which one a subcrate links is decided later, from what it links alongside (see
+        // `select_build`).
         for stdout in [
             format!(
                 "{}\n{}\n",
@@ -9301,29 +9490,129 @@ name = \"last\"
         ] {
             let deps = parse_artifacts(&stdout);
             let syn = &deps.versions[&key];
+            let rlibs: BTreeSet<&Path> = syn
+                .builds
+                .iter()
+                .filter_map(|b| b.rlib.as_deref())
+                .collect();
             assert_eq!(
-                syn.rlib.as_deref(),
-                Some(Path::new("/t/debug/deps/libsyn-bb.rlib"))
+                rlibs,
+                [
+                    Path::new("/t/debug/deps/libsyn-aa.rlib"),
+                    Path::new("/t/debug/deps/libsyn-bb.rlib"),
+                ]
+                .into_iter()
+                .collect()
             );
-            assert!(syn.conflict.is_none());
         }
     }
 
     #[test]
-    fn incompatible_feature_builds_are_flagged() {
-        // `[parsing, full]` and `[parsing, visit-mut]`: neither contains the other,
-        // so the choice is ambiguous and recorded for `external_dep` to report.
-        let stdout = format!(
-            "{}\n{}\n",
-            syn_build(r#""parsing","full""#, "aa"),
-            syn_build(r#""parsing","visit-mut""#, "bb"),
-        );
+    fn a_pipelined_rmeta_and_rlib_are_one_build() {
+        // Cargo may report the rmeta of a build ahead of its rlib, in two messages that
+        // share the `-<hash>`. They fold into one build, not two.
+        let rmeta_only = syn_build(r#""parsing""#, "aa").replace(r#"libsyn-aa.rlib","#, "");
+        let stdout = format!("{}\n{}\n", rmeta_only, syn_build(r#""parsing""#, "aa"));
         let deps = parse_artifacts(&stdout);
         let syn = &deps.versions[&("syn".to_string(), "2.0.0".to_string())];
-        assert!(
-            syn.conflict.is_some(),
-            "incomparable feature builds should flag a conflict"
+        assert_eq!(
+            syn.builds.len(),
+            1,
+            "one build, reported across two messages"
         );
+    }
+
+    #[test]
+    fn artifact_hash_reads_the_filename_hash() {
+        let h = |p: &str| artifact_hash(Path::new(p));
+        assert_eq!(
+            h("/x/deps/libserde_json-5227816e05cc32ef.rlib").as_deref(),
+            Some("5227816e05cc32ef")
+        );
+        // The rmeta of the same build carries the same hash.
+        assert_eq!(
+            h("/x/deps/libserde_json-5227816e05cc32ef.rmeta").as_deref(),
+            Some("5227816e05cc32ef")
+        );
+        // An uplifted rlib (`lib<crate>.rlib`) carries no hash.
+        assert_eq!(h("/x/libserde.rlib"), None);
+        // The hash is whatever follows the last `-`, so a crate's own `-` is ignored.
+        assert_eq!(
+            h("/x/libproc_macro2-abcd01.rlib").as_deref(),
+            Some("abcd01")
+        );
+        // A non-hex tail is not a hash.
+        assert_eq!(h("/x/libfoo-nothex.rlib"), None);
+    }
+
+    #[test]
+    fn an_ambiguous_external_is_linked_by_what_an_anchor_was_built_against() {
+        let dir = std::env::temp_dir().join(format!("subcrate-ext-anchor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `leaf` is built once; its metadata records linking the target build of `dep`
+        // (`b2b2`), not the host build (`a1a1`).
+        let leaf_rmeta = dir.join("libleaf-h.rmeta");
+        std::fs::write(&leaf_rmeta, b"\0\0link dep-b2b2 here\0").unwrap();
+        let mut config = config();
+        let mut owner = OwnerDeps::default();
+        owner.crates.insert(
+            "leaf".to_string(),
+            OwnerCrate::single(Some(dir.join("libleaf.rlib")), Some(leaf_rmeta)),
+        );
+        owner.crates.insert(
+            "dep".to_string(),
+            OwnerCrate {
+                builds: vec![
+                    OwnerBuild {
+                        rlib: Some(dir.join("libdep-a1a1.rlib")),
+                        rmeta: Some(dir.join("libdep-a1a1.rmeta")),
+                        features: vec!["host".to_string()],
+                    },
+                    OwnerBuild {
+                        rlib: Some(dir.join("libdep-b2b2.rlib")),
+                        rmeta: Some(dir.join("libdep-b2b2.rmeta")),
+                        features: Vec::new(),
+                    },
+                ],
+            },
+        );
+        config.owner_deps = owner;
+
+        // Naming `dep` alongside the anchor `leaf` links the build `leaf` was built
+        // against — the target one — not whichever is newest or has more features.
+        let links = [
+            Link {
+                alias: "leaf".to_string(),
+                target: LinkTarget::External("leaf".to_string()),
+            },
+            Link {
+                alias: "dep".to_string(),
+                target: LinkTarget::External("dep".to_string()),
+            },
+        ];
+        let deps = config
+            .extern_deps(&[top("a", vec![])], 0, &links, Path::new("out"), &[true])
+            .unwrap();
+        let dep = deps.iter().find(|d| d.internal == "dep").unwrap();
+        assert!(
+            dep.paths.iter().any(|p| p.ends_with("libdep-b2b2.rlib")),
+            "{:?}",
+            dep.paths
+        );
+
+        // Naming `dep` with nothing to anchor it is ambiguous, and reported.
+        let only_dep = [Link {
+            alias: "dep".to_string(),
+            target: LinkTarget::External("dep".to_string()),
+        }];
+        let err = config
+            .extern_deps(&[top("a", vec![])], 0, &only_dep, Path::new("out"), &[true])
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("more than once"), "{}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9365,8 +9654,8 @@ name = \"last\"
             let deps = parse_artifacts(&stdout);
             let rlib = |version: &str| {
                 deps.versions[&("dup".to_string(), version.to_string())]
-                    .rlib
-                    .clone()
+                    .rlib()
+                    .map(Path::to_path_buf)
             };
             assert_eq!(
                 rlib("1.0.0").as_deref(),
@@ -9376,9 +9665,9 @@ name = \"last\"
                 rlib("2.0.0").as_deref(),
                 Some(Path::new("/t/debug/deps/libdup-2.rlib"))
             );
-            // By name alone, the first one Cargo reported is all there is.
+            // By name alone, the first build Cargo reported leads.
             assert_eq!(
-                deps.crates["dup"].rlib.as_deref(),
+                deps.crates["dup"].rlib(),
                 Some(Path::new("/t/debug/deps/libdup-1.rlib"))
             );
         }
@@ -9418,14 +9707,14 @@ name = \"last\"
         let _ = std::fs::remove_dir_all(&dir);
         let rlib = |version: &str| {
             deps.versions[&("dup".to_string(), version.to_string())]
-                .rlib
-                .clone()
+                .rlib()
+                .map(Path::to_path_buf)
         };
         assert_eq!(rlib("1.0.0"), Some(deps_dir.join("libdup-aa.rlib")));
         assert_eq!(rlib("2.0.0"), Some(dir.join("libdup.rlib")));
         assert_eq!(
-            deps.crates["dup"].rlib,
-            Some(deps_dir.join("libdup-aa.rlib"))
+            deps.crates["dup"].rlib(),
+            Some(deps_dir.join("libdup-aa.rlib").as_path())
         );
     }
 
@@ -9462,7 +9751,7 @@ name = \"last\"
         config.owner_deps = parse_artifacts(&stdout);
         let sub = top("a", vec![]);
         let expect = |config: &Config, name: &str, rlib: &str| {
-            let dep = config.external_dep(&sub, name, "alias").unwrap();
+            let dep = config.external_dep(&sub, name, "alias", &[]).unwrap();
             // Linked under the name written, whichever crate that is ...
             assert_eq!(dep.internal, name);
             assert_eq!(dep.alias, "alias");
@@ -9470,10 +9759,12 @@ name = \"last\"
             assert_eq!(dep.paths[0], Path::new(rlib));
         };
 
-        // No version asked for (one version in the graph): whatever was built.
+        // No version asked for: by name alone the versions collapse (their features
+        // match), so the first build Cargo reported leads.
         expect(&config, "dup", "/t/debug/deps/libdup-1.rlib");
 
-        // A version asked for, by the name as it is, and by a rename of the crate.
+        // A version asked for, by the name as it is, and by a rename of the crate: the
+        // `versions` map pins one build, so there is nothing to disambiguate.
         for name in ["dup", "dup_two"] {
             config.owner_deps.externals.insert(
                 name.to_string(),
@@ -9493,6 +9784,7 @@ name = \"last\"
             },
         );
         expect(&config, "dup_one", "/t/debug/deps/libdup-1.rlib");
+
         // A rename of a crate that was not built is an error naming the written name.
         config.owner_deps.externals.insert(
             "gone".to_string(),
@@ -9502,7 +9794,7 @@ name = \"last\"
             },
         );
         let message = config
-            .external_dep(&sub, "gone", "alias")
+            .external_dep(&sub, "gone", "alias", &[])
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
@@ -9522,12 +9814,9 @@ name = \"last\"
     fn artifact_paths_are_unescaped() {
         let line = r#"{"reason":"compiler-artifact","package_id":"x","target":{"name":"c"},"filenames":["C:\\t\\libc.rlib","/t/with \"quote\"/libc.rmeta","/t/\u00e9/p.so"]}"#;
         let deps = parse_artifacts(line);
+        assert_eq!(deps.crates["c"].rlib(), Some(Path::new("C:\\t\\libc.rlib")));
         assert_eq!(
-            deps.crates["c"].rlib.as_deref(),
-            Some(Path::new("C:\\t\\libc.rlib"))
-        );
-        assert_eq!(
-            deps.crates["c"].rmeta.as_deref(),
+            deps.crates["c"].rmeta(),
             Some(Path::new("/t/with \"quote\"/libc.rmeta"))
         );
         // A proc-macro's library has no rlib, but its directory is still searched.

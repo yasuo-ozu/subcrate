@@ -115,9 +115,30 @@ fn try_run(case: &Case) -> Result<(), String> {
         rustc_version_string(&rustc)
     };
 
-    let mut externs = Vec::with_capacity(case.deps.len());
+    // Resolve each dependency to the builds left for this toolchain, keeping *all* of
+    // them, then pick one. A crate can be built more than once in a single run — once
+    // for the target and once on the host, when a proc-macro or build script pulls it
+    // onto the host side (issue #10) — and the two land side by side here. Which to link
+    // is the target build, identified by what a crate the case links *alongside* it was
+    // itself built against, not by taking the newest.
+    let mut per_dep: Vec<(&Dep, Vec<PathBuf>)> = Vec::with_capacity(case.deps.len());
     for dep in case.deps {
-        let rlib = resolve_dep(dep.krate, &candidates, version.as_deref())?;
+        per_dep.push((
+            dep,
+            toolchain_builds(dep.krate, &candidates, version.as_deref())?,
+        ));
+    }
+    // Anchors: the metadata of the dependencies Cargo built exactly once (so what they
+    // link is unambiguous). An ambiguous dependency's build is the one an anchor records.
+    let anchors: Vec<PathBuf> = per_dep
+        .iter()
+        .filter(|(_, builds)| builds.len() == 1)
+        .map(|(_, builds)| anchor_of(&builds[0]))
+        .collect();
+
+    let mut externs = Vec::with_capacity(case.deps.len());
+    for (dep, builds) in &per_dep {
+        let rlib = choose_build(dep.krate, builds, &anchors)?;
         // `--emit=metadata` resolves dependencies by their `.rmeta` (the `.rlib` may
         // be a pipelined metadata stub rustc rejects), as `cargo check` does; fall
         // back to the `.rlib` when no `.rmeta` sits beside it.
@@ -258,22 +279,21 @@ fn artifacts() -> Result<(ArtifactIndex, BTreeSet<PathBuf>), String> {
     Ok((rlibs, dirs))
 }
 
-/// Resolves one external dependency to the `.rlib` built by the current toolchain.
+/// The builds of one external dependency left for the current toolchain — *all* of
+/// them, not one chosen here.
 ///
 /// `candidates` is every `lib<krate>-<hash>.rlib` found for the crate. When the
 /// compiler `version` is known, builds made by a *different* toolchain are dropped
 /// (see [`artifact_built_by`]); otherwise rustc might be handed another toolchain's
 /// rlib and reject it with `E0514`. A candidate that cannot be read is kept — better
-/// to try it than to discard the only copy. Among the builds left for this toolchain
-/// the newest is taken, matching how Cargo's own linking resolves several builds (so
-/// a dependency rebuilt with other features in the same target directory does not stop
-/// the test, it just links the most recent). It is an error only when *nothing* is
-/// left: the crate is not a dependency at all, or every build is another toolchain's.
-fn resolve_dep(
+/// to try it than to discard the only copy. It is an error when *nothing* is left: the
+/// crate is not a dependency at all, or every build is another toolchain's. Which of
+/// several surviving builds to link is decided by [`choose_build`], not here.
+fn toolchain_builds(
     krate: &str,
     candidates: &ArtifactIndex,
     version: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> Result<Vec<PathBuf>, String> {
     let found: &[PathBuf] = candidates.get(krate).map(Vec::as_slice).unwrap_or(&[]);
     if found.is_empty() {
         return Err(format!(
@@ -285,33 +305,65 @@ fn resolve_dep(
         ));
     }
 
-    let matching: Vec<&PathBuf> = match version {
+    let matching: Vec<PathBuf> = match version {
         Some(version) => found
             .iter()
             .filter(|rlib| artifact_built_by(rlib, version).unwrap_or(true))
+            .cloned()
             .collect(),
-        None => found.iter().collect(),
+        None => found.to_vec(),
     };
 
-    match matching.into_iter().max_by_key(|rlib| file_mtime(rlib)) {
-        Some(rlib) => Ok(rlib.clone()),
-        None => Err(format!(
+    if matching.is_empty() {
+        return Err(format!(
             "every compiled `{krate}` among this test crate's build artifacts ({n} found) was built \
              by a different toolchain than the one running this test. Build the dependency with \
              this toolchain, or give each toolchain its own target directory (set \
              `CARGO_TARGET_DIR`).",
             krate = krate,
             n = found.len(),
-        )),
+        ));
     }
+    Ok(matching)
 }
 
-/// The last-modified time of `path`, or the epoch when it cannot be read — for
-/// picking the newest of several builds, as Cargo's own linking would.
-fn file_mtime(path: &Path) -> std::time::SystemTime {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .unwrap_or(std::time::UNIX_EPOCH)
+/// Picks which of `builds` (all for this toolchain) to link. One build needs no
+/// choice. Several arise when Cargo built the crate more than once in one run — host
+/// and target (issue #10), or different features — and the one to link is the build an
+/// `anchor` records linking: for each build, its `-<hash>` is searched for in the
+/// anchor files (the metadata of crates built once that the case also links). Errors,
+/// rather than guessing, when the anchors do not single out one build.
+fn choose_build(krate: &str, builds: &[PathBuf], anchors: &[PathBuf]) -> Result<PathBuf, String> {
+    if let [only] = builds {
+        return Ok(only.clone());
+    }
+    if let Some(rlib) =
+        crate::build::select_by_anchor(builds, anchors, |p| crate::build::artifact_hash(p))
+    {
+        return Ok(rlib.clone());
+    }
+    Err(format!(
+        "the dependency `{krate}` was built more than once for this toolchain ({n} builds) — most \
+         often once for the target and once on the host, for a proc-macro or a build script — and \
+         no other crate this case links identifies which build it needs, so the choice is \
+         ambiguous. Also name a crate that itself depends on `{krate}` (for example one whose \
+         values you pass to it) so the right build can be matched, or build `{krate}` only once \
+         (give each toolchain its own target directory, or build for an explicit `--target`).",
+        krate = krate,
+        n = builds.len(),
+    ))
+}
+
+/// The anchor file for a build: the sibling `.rmeta` when it exists (it records the
+/// crate's own dependencies, each with the `-<hash>` of the build it was linked
+/// against), else the `.rlib` itself.
+fn anchor_of(rlib: &Path) -> PathBuf {
+    let rmeta = rlib.with_extension("rmeta");
+    if rmeta.is_file() {
+        rmeta
+    } else {
+        rlib.to_path_buf()
+    }
 }
 
 /// The running compiler's version string (`$RUSTC --version`), e.g.
@@ -488,26 +540,29 @@ mod tests {
     }
 
     #[test]
-    fn resolve_dep_picks_the_current_toolchains_build() {
+    fn toolchain_builds_keeps_this_toolchains_build() {
         let dir = tmp_dir();
         let cur = "rustc 1.50.0 (abc 2020)";
         let other = "rustc 1.49.0 (xyz 2019)";
         let mine = make_rlib(&dir, "dep", "aaaa", cur);
         let theirs = make_rlib(&dir, "dep", "bbbb", other);
         let cands = one("dep", vec![theirs, mine.clone()]);
-        assert_eq!(resolve_dep("dep", &cands, Some(cur)).unwrap(), mine);
+        assert_eq!(
+            toolchain_builds("dep", &cands, Some(cur)).unwrap(),
+            vec![mine]
+        );
         // An unknown crate gets the "not a dependency" guidance.
-        let err = resolve_dep("absent", &cands, Some(cur)).unwrap_err();
+        let err = toolchain_builds("absent", &cands, Some(cur)).unwrap_err();
         assert!(err.contains("could not find a compiled"), "{}", err);
     }
 
     #[test]
-    fn resolve_dep_errors_when_only_another_toolchain_is_present() {
+    fn toolchain_builds_errors_when_only_another_toolchain_is_present() {
         let dir = tmp_dir();
         let cur = "rustc 1.50.0 (abc 2020)";
         let theirs = make_rlib(&dir, "dep", "bbbb", "rustc 1.49.0 (xyz 2019)");
         let cands = one("dep", vec![theirs]);
-        let err = resolve_dep("dep", &cands, Some(cur)).unwrap_err();
+        let err = toolchain_builds("dep", &cands, Some(cur)).unwrap_err();
         assert!(err.contains("different toolchain"), "{}", err);
     }
 
@@ -533,23 +588,51 @@ mod tests {
     }
 
     #[test]
-    fn resolve_dep_takes_a_build_for_this_toolchain_over_a_newer_foreign_one() {
-        // Two builds for the current toolchain resolve without error (no ambiguity
-        // failure), returning one of them.
+    fn toolchain_builds_keeps_every_build_for_this_toolchain() {
         let dir = tmp_dir();
         let cur = "rustc 1.50.0 (abc 2020)";
         let a = make_rlib(&dir, "dep", "aaaa", cur);
         let b = make_rlib(&dir, "dep", "cccc", cur);
+        // Both of this toolchain's builds are kept — none is dropped by recency.
         let cands = one("dep", vec![a.clone(), b.clone()]);
-        let got = resolve_dep("dep", &cands, Some(cur)).unwrap();
-        assert!(got == a || got == b, "got {}", got.display());
+        let mut got = toolchain_builds("dep", &cands, Some(cur)).unwrap();
+        got.sort();
+        let mut want = vec![a, b];
+        want.sort();
+        assert_eq!(got, want);
 
-        // The toolchain filter beats recency: a foreign build written *later* must not
-        // win over this toolchain's older one (here only `mine` survives the filter).
+        // A foreign build is dropped even when written later; only this toolchain's
+        // build survives the filter.
         let dir2 = tmp_dir();
         let mine = make_rlib(&dir2, "dep", "aaaa", cur);
         let theirs = make_rlib(&dir2, "dep", "cccc", "rustc 1.49.0 (xyz 2019)");
         let cands = one("dep", vec![mine.clone(), theirs]);
-        assert_eq!(resolve_dep("dep", &cands, Some(cur)).unwrap(), mine);
+        assert_eq!(
+            toolchain_builds("dep", &cands, Some(cur)).unwrap(),
+            vec![mine]
+        );
+    }
+
+    #[test]
+    fn choose_build_pins_an_ambiguous_dep_by_its_anchor() {
+        let dir = tmp_dir();
+        let cur = "rustc 1.50.0 (abc 2020)";
+        // Two builds of `dep` for this toolchain: a host build and a target build.
+        let host = make_rlib(&dir, "dep", "a1a1", cur);
+        let target = make_rlib(&dir, "dep", "b2b2", cur);
+        let builds = vec![host, target.clone()];
+        // A single build needs no anchor.
+        assert_eq!(
+            choose_build("dep", std::slice::from_ref(&target), &[]).unwrap(),
+            target
+        );
+        // An anchor whose metadata records linking the `b2b2` build selects it — not
+        // whichever is newest.
+        let anchor = dir.join("libleaf-h.rmeta");
+        std::fs::write(&anchor, b"\0links dep-b2b2 here\0").unwrap();
+        assert_eq!(choose_build("dep", &builds, &[anchor]).unwrap(), target);
+        // With nothing to anchor the choice, the ambiguity is reported, not guessed.
+        let err = choose_build("dep", &builds, &[]).unwrap_err();
+        assert!(err.contains("more than once"), "{}", err);
     }
 }
