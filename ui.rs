@@ -58,6 +58,13 @@ pub struct Dep {
     pub alias: &'static str,
     /// The crate's own name, snake-cased as it appears in `lib<krate>-<hash>.rlib`.
     pub krate: &'static str,
+    /// The exact artifact the test crate itself was given for this crate (rustc's
+    /// `--extern`), when the macro could read it (issue 11): the case links this file and
+    /// finds the crate's own dependencies beside it, instead of scanning the target
+    /// directory, where one crate may have several builds. `None` when the test crate's
+    /// arguments named no such dependency — a proc-macro server with no `--extern`, say —
+    /// and the build is found by scanning instead.
+    pub path: Option<&'static str>,
 }
 
 /// A [`Case`]'s UI-test expectations, mirroring
@@ -102,34 +109,42 @@ pub fn run(case: &Case) {
 
 fn try_run(case: &Case) -> Result<(), String> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
-    let (candidates, search_dirs) = artifacts()?;
+
+    // The `-L` search paths — every folder holding an artifact — are always needed, so
+    // rustc can resolve each linked crate's *own* dependencies (a `--extern` crate's
+    // transitive deps are picked from here by the hashes its metadata records). The
+    // candidate rlibs the same scan collects are used only for a dependency that has to be
+    // found by scanning: one with no `--extern` path (issue 11).
+    let (candidates, scan_dirs) = artifacts()?;
+    let needs_scan = case.deps.iter().any(|dep| dep.path.is_none());
     // The running compiler's version string, which rustc embeds verbatim in every
-    // artifact it builds, so a case links the dependency built by *this* toolchain —
-    // not whichever copy is newest, which may be another toolchain's and fail with
-    // `E0514` when several share one target directory (issue 3). Only needed when the
-    // case has dependencies to resolve; `None` if `rustc --version` could not be run,
-    // in which case the check is skipped.
-    let version = if case.deps.is_empty() {
-        None
-    } else {
+    // artifact it builds, so a scanned dependency links the build made by *this*
+    // toolchain — not whichever copy is newest, which may be another toolchain's and fail
+    // with `E0514` when several share one target directory (issue 3). Needed only to
+    // filter scanned builds; `None` if `rustc --version` could not be run, or nothing is
+    // scanned.
+    let version = if needs_scan {
         rustc_version_string(&rustc)
+    } else {
+        None
     };
 
-    // Resolve each dependency to the builds left for this toolchain, keeping *all* of
-    // them, then pick one. A crate can be built more than once in a single run — once
-    // for the target and once on the host, when a proc-macro or build script pulls it
-    // onto the host side (issue #10) — and the two land side by side here. Which to link
-    // is the target build, identified by what a crate the case links *alongside* it was
-    // itself built against, not by taking the newest.
+    // Per dependency, the builds to choose among: the one file the test crate was linked
+    // against, or every build left for this toolchain when it must be found by scanning. A
+    // crate can be built more than once in one run — host and target (issue #10), or
+    // different features — so a scanned dependency with several builds is pinned below by
+    // what the case links alongside it; a `--extern` one never is.
     let mut per_dep: Vec<(&Dep, Vec<PathBuf>)> = Vec::with_capacity(case.deps.len());
     for dep in case.deps {
-        per_dep.push((
-            dep,
-            toolchain_builds(dep.krate, &candidates, version.as_deref())?,
-        ));
+        let builds = match dep.path {
+            Some(path) => vec![PathBuf::from(path)],
+            None => toolchain_builds(dep.krate, &candidates, version.as_deref())?,
+        };
+        per_dep.push((dep, builds));
     }
-    // Anchors: the metadata of the dependencies Cargo built exactly once (so what they
-    // link is unambiguous). An ambiguous dependency's build is the one an anchor records.
+    // Anchors for a still-ambiguous dependency: the metadata of every dependency already
+    // pinned to one build — those the test crate linked by `--extern`, and the scanned
+    // ones built only once.
     let anchors: Vec<PathBuf> = per_dep
         .iter()
         .filter(|(_, builds)| builds.len() == 1)
@@ -137,8 +152,20 @@ fn try_run(case: &Case) -> Result<(), String> {
         .collect();
 
     let mut externs = Vec::with_capacity(case.deps.len());
+    let mut search_dirs = scan_dirs;
     for (dep, builds) in &per_dep {
-        let rlib = choose_build(dep.krate, builds, &anchors)?;
+        let rlib = if builds.len() == 1 {
+            builds[0].clone()
+        } else {
+            choose_build(dep.krate, builds, &anchors)?
+        };
+        // A `--extern` file's folder is searched too, so the crate's own dependencies —
+        // which rustc picks by the hashes the file's metadata records — resolve exactly.
+        if dep.path.is_some() {
+            if let Some(parent) = rlib.parent() {
+                search_dirs.insert(parent.to_path_buf());
+            }
+        }
         // `--emit=metadata` resolves dependencies by their `.rmeta` (the `.rlib` may
         // be a pipelined metadata stub rustc rejects), as `cargo check` does; fall
         // back to the `.rlib` when no `.rmeta` sits beside it.

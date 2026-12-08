@@ -195,6 +195,9 @@ fn expand_harness(
     // survive in diagnostics; fall back to re-printing the tokens.
     let body_src = case_body_source(item_mod, inner, items);
 
+    // The files rustc was given to compile this (the test) crate, by crate name. A case
+    // links exactly these, so it checks the same build the test crate links (issue 11).
+    let extern_paths = cargo_extern_paths();
     let deps: Vec<proc_macro2::TokenStream> = args
         .deps
         .iter()
@@ -202,7 +205,13 @@ fn expand_harness(
             let alias = &dep.alias;
             // An external dependency is a bare crate name; link it by its own name.
             let krate = dep.path.first().cloned().unwrap_or_default();
-            quote! { ::subcrate::ui::Dep { alias: #alias, krate: #krate } }
+            // The exact file the test crate was given for this crate, when it has it:
+            // the case then links that, with no scan of the target directory.
+            let path = match extern_paths.get(&krate) {
+                Some(path) => quote! { ::core::option::Option::Some(#path) },
+                None => quote! { ::core::option::Option::None },
+            };
+            quote! { ::subcrate::ui::Dep { alias: #alias, krate: #krate, path: #path } }
         })
         .collect();
 
@@ -260,6 +269,78 @@ fn option_usize(count: Option<usize>) -> proc_macro2::TokenStream {
     match count {
         Some(n) => quote! { ::core::option::Option::Some(#n) },
         None => quote! { ::core::option::Option::None },
+    }
+}
+
+/// The `--extern NAME=PATH` arguments rustc was given to compile *this* crate — the test
+/// crate whose `#[subcrate(should_error …)]` module is expanding. Cargo passes one for
+/// each of the test crate's dependencies, dev-dependencies included, and this macro runs
+/// inside that rustc, so a case can link exactly the files the test crate links (issue
+/// 11) instead of scanning the target directory, where one crate may have been built
+/// many times. The map is keyed by the name rustc knows each crate by — the name the
+/// test crate uses for it, so a Cargo rename resolves. Empty when the arguments carry no
+/// `--extern` (a proc-macro server such as rust-analyzer's, which does not run tests);
+/// such a case falls back to the scan.
+fn cargo_extern_paths() -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    collect_externs(std::env::args().collect(), &mut map, 0);
+    map
+}
+
+/// Walks `args` for `--extern` / `--extern=…` specs, following an `@file` argument file
+/// (one argument per line, which Cargo writes when the command line would be too long, as
+/// on Windows). `depth` bounds the argument-file recursion.
+fn collect_externs(
+    args: Vec<String>,
+    map: &mut std::collections::BTreeMap<String, String>,
+    depth: u32,
+) {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if let Some(file) = arg.strip_prefix('@') {
+            if depth < 8 {
+                if let Ok(text) = std::fs::read_to_string(file) {
+                    let lines = text.lines().map(str::to_string).collect();
+                    collect_externs(lines, map, depth + 1);
+                }
+            }
+        } else if arg == "--extern" {
+            if let Some(spec) = args.next() {
+                record_extern(&spec, map);
+            }
+        } else if let Some(spec) = arg.strip_prefix("--extern=") {
+            record_extern(spec, map);
+        }
+    }
+}
+
+/// Records one `--extern` spec `[OPTIONS:]NAME=PATH`. rustc allows options before the
+/// name, separated by a `:` (`priv`, `noprelude`, `nounused`, …); they are dropped — the
+/// name is the last `:`-segment (a Windows path's `C:` is in `PATH`, after the `=`, so it
+/// is untouched). A spec with no `=PATH` (e.g. `--extern proc_macro`) is skipped. When a
+/// name comes twice — the `.rlib` and the `.rmeta` of one build, as nightly passes — the
+/// `.rlib` is kept, since [`run`] resolves the matching `.rmeta` beside it.
+fn record_extern(spec: &str, map: &mut std::collections::BTreeMap<String, String>) {
+    let eq = match spec.find('=') {
+        Some(eq) => eq,
+        None => return,
+    };
+    let (name_part, path) = (&spec[..eq], &spec[eq + 1..]);
+    let name = name_part.rsplit(':').next().unwrap_or(name_part);
+    if name.is_empty() || path.is_empty() {
+        return;
+    }
+    let is_rlib = |p: &str| {
+        std::path::Path::new(p)
+            .extension()
+            .map_or(false, |e| e == "rlib")
+    };
+    // Keep the first seen, unless this one is the `.rlib` and the kept one is not.
+    if map
+        .get(name)
+        .map_or(true, |kept| is_rlib(path) && !is_rlib(kept))
+    {
+        map.insert(name.to_string(), path.to_string());
     }
 }
 
@@ -573,7 +654,78 @@ fn subcrate_core_manifest_name() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{blank_outer_braces, body_lead_from};
+    use super::{blank_outer_braces, body_lead_from, collect_externs};
+    use std::collections::BTreeMap;
+
+    fn externs(args: &[&str]) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        collect_externs(args.iter().map(|s| s.to_string()).collect(), &mut map, 0);
+        map
+    }
+
+    #[test]
+    fn extern_specs_are_read_in_both_forms() {
+        let map = externs(&[
+            "rustc",
+            "--extern",
+            "serde_json=/t/deps/libserde_json-ab.rlib",
+            "--crate-type=lib",
+            "--extern=deps=/t/deps/libdeps-cd.rlib",
+        ]);
+        assert_eq!(map["serde_json"], "/t/deps/libserde_json-ab.rlib");
+        assert_eq!(map["deps"], "/t/deps/libdeps-cd.rlib");
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn extern_name_options_and_pathless_specs_are_handled() {
+        let map = externs(&[
+            // Options before the name, separated by `:`, are dropped.
+            "--extern",
+            "priv:noprelude:core=/t/libcore.rlib",
+            // No `=PATH` (e.g. a sysroot crate): skipped.
+            "--extern",
+            "proc_macro",
+            // A Windows path keeps its `C:` — only the NAME (before `=`) is split on `:`.
+            "--extern",
+            "win=C:\\t\\libwin-ef.rlib",
+        ]);
+        assert_eq!(map["core"], "/t/libcore.rlib");
+        assert_eq!(map["win"], "C:\\t\\libwin-ef.rlib");
+        assert!(!map.contains_key("proc_macro"));
+    }
+
+    #[test]
+    fn the_rlib_is_kept_when_a_name_comes_as_both_rlib_and_rmeta() {
+        // Nightly passes a build's `.rlib` and `.rmeta` both; the `.rlib` wins whichever
+        // order they come in, since `run` resolves the matching `.rmeta` beside it.
+        let rmeta_first = externs(&[
+            "--extern",
+            "x=/t/libx-aa.rmeta",
+            "--extern",
+            "x=/t/libx-aa.rlib",
+        ]);
+        assert_eq!(rmeta_first["x"], "/t/libx-aa.rlib");
+        let rlib_first = externs(&[
+            "--extern",
+            "x=/t/libx-aa.rlib",
+            "--extern",
+            "x=/t/libx-aa.rmeta",
+        ]);
+        assert_eq!(rlib_first["x"], "/t/libx-aa.rlib");
+    }
+
+    #[test]
+    fn an_argument_file_is_followed() {
+        let dir = std::env::temp_dir().join(format!("subcrate-argfile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("args");
+        // One argument per line, as Cargo writes them.
+        std::fs::write(&file, "--extern\nfromfile=/t/libfromfile- gg.rlib\n").unwrap();
+        let map = externs(&["rustc", &format!("@{}", file.display())]);
+        assert_eq!(map["fromfile"], "/t/libfromfile- gg.rlib");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn body_lead_puts_the_body_at_its_original_line_and_column() {
