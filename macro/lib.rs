@@ -80,19 +80,25 @@ fn expand(args: Args, item_mod: ItemMod) -> syn::Result<proc_macro2::TokenStream
                  so the module is removed here instead of reported.\n\n{}",
                 ident, reason
             );
+            let standin = rust_analyzer_standin(&outer_attrs, vis, ident, items);
             return Ok(quote! {
+                #[cfg(not(rust_analyzer))]
                 #(#outer_attrs)*
                 #vis mod #ident {
                     ::core::compile_error!(#message);
                 }
+                #standin
             });
         }
         Err(message) => {
+            let standin = rust_analyzer_standin(&outer_attrs, vis, ident, items);
             return Ok(quote! {
+                #[cfg(not(rust_analyzer))]
                 #(#outer_attrs)*
                 #vis mod #ident {
                     ::core::compile_error!(#message);
                 }
+                #standin
             });
         }
     };
@@ -103,9 +109,12 @@ fn expand(args: Args, item_mod: ItemMod) -> syn::Result<proc_macro2::TokenStream
     // helper would have failed the build). Expand to an empty module that keeps the
     // name, visibility and outer attributes in place.
     if args.expects_error() {
+        let standin = rust_analyzer_standin(&outer_attrs, vis, ident, items);
         return Ok(quote! {
+            #[cfg(not(rust_analyzer))]
             #(#outer_attrs)*
             #vis mod #ident {}
+            #standin
         });
     }
 
@@ -138,6 +147,29 @@ fn expand(args: Args, item_mod: ItemMod) -> syn::Result<proc_macro2::TokenStream
             #doc_surface
         }
     })
+}
+
+/// The module rust-analyzer sees, under `cfg(rust_analyzer)`: the subcrate's real body
+/// items, with their original spans, so "go to definition" resolves into the body and
+/// onto a `use` that re-exports one of its items.
+///
+/// Emitted alongside expansions whose real output has no inline body — a `#[test]`, a
+/// `compile_error!`, or an empty module — which rust-analyzer cannot otherwise follow
+/// (it runs no build helper, so `manifest_dir()` is `None` under it). The real output is
+/// gated `cfg(not(rust_analyzer))` so the module is defined once.
+fn rust_analyzer_standin(
+    outer_attrs: &[&syn::Attribute],
+    vis: &syn::Visibility,
+    ident: &Ident,
+    items: &[syn::Item],
+) -> proc_macro2::TokenStream {
+    quote! {
+        #[cfg(rust_analyzer)]
+        #(#outer_attrs)*
+        #vis mod #ident {
+            #(#items)*
+        }
+    }
 }
 
 /// Expands a `#[subcrate(should_error …)]` module into a `#[test]` that compiles its
@@ -225,7 +257,9 @@ fn expand_harness(
         None => quote! { ::core::option::Option::None },
     };
 
+    let standin = rust_analyzer_standin(&outer_attrs, &item_mod.vis, ident, items);
     Ok(quote! {
+        #[cfg(not(rust_analyzer))]
         #(#outer_attrs)*
         #[test]
         fn #ident() {
@@ -247,6 +281,7 @@ fn expand_harness(
                 },
             });
         }
+        #standin
     })
 }
 
