@@ -5865,24 +5865,48 @@ impl OwnerCrate {
 /// here by a guess (the old "feature superset wins", which silently linked the host
 /// build in issue #10, is gone).
 ///
-/// Builds with an *equal* feature set are folded into one: that covers the two messages
-/// of a single build — Cargo pipelines the rmeta ahead of the rlib — and also two
-/// interchangeable builds of one version with the same features (for example the host's
-/// and the target's copies in a cross build, either of which a subcrate on that side can
-/// link). Only a genuine feature *difference* — the mark of the host/target split that
-/// matters (issue #10) — makes a separate candidate.
+/// Builds with an *equal* feature set are folded into one. Two sub-cases:
+///
+///   * The *same* build reported twice — Cargo pipelines the rmeta ahead of the rlib, in
+///     two messages that share the `-<hash>`. Its files are filled in together.
+///   * Two *different* builds of one version with the same features (the host's and the
+///     target's copies in a cross build, say): same interface, so either is linkable, but
+///     to keep *which* file a subcrate links from being decided by the order Cargo happened
+///     to report the two messages in, the build with the smaller `-<hash>` is kept (issue
+///     #10 follow-up). This is only a deterministic tie-break among interchangeable builds,
+///     not a correctness choice; a genuine feature *difference* — the host/target split
+///     that matters — still makes a separate candidate the anchor resolves.
 fn merge_build(
     slot: &mut OwnerCrate,
     rlib: Option<PathBuf>,
     rmeta: Option<PathBuf>,
     features: &[String],
 ) {
+    let incoming_hash = build_hash(&rlib, &rmeta);
     for build in &mut slot.builds {
-        if build.features.as_slice() == features {
-            build.rlib = build.rlib.take().or(rlib);
-            build.rmeta = build.rmeta.take().or(rmeta);
-            return;
+        if build.features.as_slice() != features {
+            continue;
         }
+        match (build_hash(&build.rlib, &build.rmeta), &incoming_hash) {
+            // A different, interchangeable build (equal features, different hash): keep the
+            // smaller hash, so the choice does not depend on Cargo's report order. When the
+            // incoming build wins, its files replace the slot's wholesale — the ones there
+            // belong to the other build; the winner's second message fills in whatever is
+            // still `None`, and `prefer_hashed_rlib` repoints the rlib to its rmeta's
+            // sibling afterwards.
+            (Some(existing), Some(incoming)) if &existing != incoming => {
+                if incoming < &existing {
+                    build.rlib = rlib;
+                    build.rmeta = rmeta;
+                }
+            }
+            // The same build (same hash), or one whose files carry no hash: fold together.
+            _ => {
+                build.rlib = build.rlib.take().or(rlib);
+                build.rmeta = build.rmeta.take().or(rmeta);
+            }
+        }
+        return;
     }
     slot.builds.push(OwnerBuild {
         rlib,
@@ -9523,6 +9547,40 @@ name = \"last\"
     }
 
     #[test]
+    fn interchangeable_builds_collapse_to_the_smaller_hash_whatever_the_order() {
+        // Two builds of one version with the *same* features but different hashes (a cross
+        // build's host and target copies, say): they fold into a single candidate, and the
+        // one kept is the smaller `-<hash>` — `aa` here — whichever order Cargo reports them,
+        // so the linked file does not depend on report order.
+        let key = ("syn".to_string(), "2.0.0".to_string());
+        for stdout in [
+            format!(
+                "{}\n{}\n",
+                syn_build(r#""parsing""#, "aa"),
+                syn_build(r#""parsing""#, "bb")
+            ),
+            format!(
+                "{}\n{}\n",
+                syn_build(r#""parsing""#, "bb"),
+                syn_build(r#""parsing""#, "aa")
+            ),
+        ] {
+            let deps = parse_artifacts(&stdout);
+            let syn = &deps.versions[&key];
+            assert_eq!(syn.builds.len(), 1, "interchangeable builds fold into one");
+            assert_eq!(
+                syn.rlib(),
+                Some(Path::new("/t/debug/deps/libsyn-aa.rlib")),
+                "the smaller hash is kept"
+            );
+            assert_eq!(
+                syn.rmeta(),
+                Some(Path::new("/t/debug/deps/libsyn-aa.rmeta"))
+            );
+        }
+    }
+
+    #[test]
     fn artifact_hash_reads_the_filename_hash() {
         let h = |p: &str| artifact_hash(Path::new(p));
         assert_eq!(
@@ -9760,7 +9818,7 @@ name = \"last\"
         };
 
         // No version asked for: by name alone the versions collapse (their features
-        // match), so the first build Cargo reported leads.
+        // match), so the build with the smaller `-<hash>` leads, whatever the report order.
         expect(&config, "dup", "/t/debug/deps/libdup-1.rlib");
 
         // A version asked for, by the name as it is, and by a rename of the crate: the
