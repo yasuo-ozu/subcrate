@@ -555,6 +555,14 @@ impl Config {
             rerun_if_changed(file);
         }
         println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+        // `#[subcrate]` expansions gate on `cfg(rust_analyzer)` (set by rust-analyzer
+        // while it analyzes). Declare it expected so rustc's `unexpected_cfgs` lint does
+        // not flag it here. `rustc-check-cfg` arrived in 1.80, so skip it on older
+        // toolchains; the single-colon form keeps the `cargo::` syntax (and its 1.77
+        // floor) off this crate's 1.56 MSRV.
+        if rustc_release(&self.rustc).map_or(false, |v| v >= [1, 80, 0]) {
+            println!("cargo:rustc-check-cfg=cfg(rust_analyzer)");
+        }
 
         // Resolve who depends on whom, then compile in dependency order so every
         // dependency's artifact exists before its dependents are compiled.
@@ -2860,6 +2868,23 @@ fn rustc_key(rustc: &Path) -> Option<String> {
         })
         .collect();
     Some(key)
+}
+
+/// The compiler's release version from `rustc -vV` (`release:`), as `[major, minor,
+/// patch]`. `None` if it cannot be read or parsed.
+fn rustc_release(rustc: &Path) -> Option<[u64; 3]> {
+    let output = Command::new(rustc).arg("-vV").output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let release = text
+        .lines()
+        .find_map(|line| line.strip_prefix("release:"))?
+        .trim();
+    let parts = version_components(release)?;
+    Some([
+        parts.first().copied().unwrap_or(0),
+        parts.get(1).copied().unwrap_or(0),
+        parts.get(2).copied().unwrap_or(0),
+    ])
 }
 
 /// A discovered `#[subcrate]` module.

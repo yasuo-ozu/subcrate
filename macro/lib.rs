@@ -80,19 +80,25 @@ fn expand(args: Args, item_mod: ItemMod) -> syn::Result<proc_macro2::TokenStream
                  so the module is removed here instead of reported.\n\n{}",
                 ident, reason
             );
+            let standin = rust_analyzer_standin(&outer_attrs, vis, ident, items);
             return Ok(quote! {
+                #[cfg(not(rust_analyzer))]
                 #(#outer_attrs)*
                 #vis mod #ident {
                     ::core::compile_error!(#message);
                 }
+                #standin
             });
         }
         Err(message) => {
+            let standin = rust_analyzer_standin(&outer_attrs, vis, ident, items);
             return Ok(quote! {
+                #[cfg(not(rust_analyzer))]
                 #(#outer_attrs)*
                 #vis mod #ident {
                     ::core::compile_error!(#message);
                 }
+                #standin
             });
         }
     };
@@ -103,27 +109,26 @@ fn expand(args: Args, item_mod: ItemMod) -> syn::Result<proc_macro2::TokenStream
     // helper would have failed the build). Expand to an empty module that keeps the
     // name, visibility and outer attributes in place.
     if args.expects_error() {
+        let standin = rust_analyzer_standin(&outer_attrs, vis, ident, items);
         return Ok(quote! {
+            #[cfg(not(rust_analyzer))]
             #(#outer_attrs)*
             #vis mod #ident {}
+            #standin
         });
     }
 
     let internal_ident = Ident::new(&internal, Span::call_site());
 
-    // Build (`cfg(not(doc))`): bind the name to the real, separately compiled
-    // crate. This is the real expansion.
-    //
-    // Doc (`cfg(doc)`): rustdoc is not given the build helper's library search
-    // path, so it cannot resolve the `extern crate` while documenting this
-    // package. Instead we emit a module with the same name and visibility that
-    // reproduces enough of the subcrate's public surface for `cargo doc` to work.
-    // (A downstream package documenting its own code still goes through the real
-    // crate, since dependencies are not compiled with `cfg(doc)`.)
-    //
-    // A library subcrate's body may name its dependencies (the real build links
-    // them with `--extern`), so the stand-in imports the sibling ones from their
-    // own stand-ins and the external ones from the owner's, under the same names.
+    // Under `cfg(not(any(doc, rust_analyzer)))` — every ordinary build/check/test — bind
+    // the name to the real, separately compiled crate. Neither rustdoc nor rust-analyzer
+    // gets the build helper's search path, so neither can resolve that `extern crate`;
+    // under `cfg(any(doc, rust_analyzer))` emit instead a module of the same name and
+    // visibility reproducing the body (with its original spans), so `cargo doc` works and
+    // rust-analyzer resolves and jumps into the source. `rust_analyzer` is the cfg
+    // rust-analyzer sets while it analyzes; the build helper declares it to `check-cfg`.
+    // A library subcrate's body may name its dependencies, so the stand-in imports the
+    // siblings from their own stand-ins and the externals from the owner's.
     let doc_surface = if args.proc_macro {
         proc_macro_doc_surface(items, &internal)
     } else {
@@ -132,16 +137,39 @@ fn expand(args: Args, item_mod: ItemMod) -> syn::Result<proc_macro2::TokenStream
     };
 
     Ok(quote! {
-        #[cfg(not(doc))]
+        #[cfg(not(any(doc, rust_analyzer)))]
         #(#outer_attrs)*
         #vis extern crate #internal_ident as #ident;
 
-        #[cfg(doc)]
+        #[cfg(any(doc, rust_analyzer))]
         #(#outer_attrs)*
         #vis mod #ident {
             #doc_surface
         }
     })
+}
+
+/// The module rust-analyzer sees, under `cfg(rust_analyzer)`: the subcrate's real body
+/// items, with their original spans, so "go to definition" resolves into the body and
+/// onto a `use` that re-exports one of its items.
+///
+/// Emitted alongside expansions whose real output has no inline body — a `#[test]`, a
+/// `compile_error!`, or an empty module — which rust-analyzer cannot otherwise follow
+/// (it runs no build helper, so `manifest_dir()` is `None` under it). The real output is
+/// gated `cfg(not(rust_analyzer))` so the module is defined once.
+fn rust_analyzer_standin(
+    outer_attrs: &[&syn::Attribute],
+    vis: &syn::Visibility,
+    ident: &Ident,
+    items: &[syn::Item],
+) -> proc_macro2::TokenStream {
+    quote! {
+        #[cfg(rust_analyzer)]
+        #(#outer_attrs)*
+        #vis mod #ident {
+            #(#items)*
+        }
+    }
 }
 
 /// Expands a `#[subcrate(should_error …)]` module into a `#[test]` that compiles its
@@ -229,7 +257,9 @@ fn expand_harness(
         None => quote! { ::core::option::Option::None },
     };
 
+    let standin = rust_analyzer_standin(&outer_attrs, &item_mod.vis, ident, items);
     Ok(quote! {
+        #[cfg(not(rust_analyzer))]
         #(#outer_attrs)*
         #[test]
         fn #ident() {
@@ -251,6 +281,7 @@ fn expand_harness(
                 },
             });
         }
+        #standin
     })
 }
 
@@ -413,8 +444,8 @@ fn body_lead_from(line: usize, column: usize) -> String {
 }
 
 /// Produces the `use` items that bring a library subcrate's dependencies into
-/// scope in its `cfg(doc)` stand-in, mirroring the `--extern` names of the real
-/// crate.
+/// scope in its `cfg(any(doc, rust_analyzer))` stand-in, mirroring the `--extern`
+/// names of the real crate.
 ///
 /// Each sibling dependency's stand-in lives at its module path from the crate
 /// root, so `crate::<path>` reaches it. Like the real crate-root import, the names
