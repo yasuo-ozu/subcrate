@@ -863,7 +863,7 @@ impl Config {
         // against; refuse to guess when none does.
         let build = match builds.as_slice() {
             [only] => *only,
-            many => self.select_build(sub, name, crate_name, many, anchors)?,
+            many => self.select_build(owner_deps, sub, name, crate_name, many, anchors)?,
         };
         // Cargo pipelines compilation: the rlib alone has only a metadata stub, so
         // the real `.rmeta` has to be named as well.
@@ -882,11 +882,22 @@ impl Config {
     }
 
     /// Picks which of several builds of `crate_name` the subcrate `sub` must link, from
-    /// the `anchors` — the crates `sub` also links that were built against one of them.
-    /// Errors, listing the builds, when the anchors do not single one out (so a wrong
-    /// build is never linked silently).
+    /// the `anchors` — the crates `sub` also links, each built once:
+    ///
+    ///   1. the build an anchor was itself built against, if one was;
+    ///   2. else the one build that links the same copy as the anchors of every crate it
+    ///      shares with them (see [`drop_conflicting`]) — `serde_json` next to a crate
+    ///      built against the same `serde_core`, say, when that crate does not depend on
+    ///      `serde_json` itself;
+    ///   3. else, when the builds left all have the same features and nothing tells them
+    ///      apart, the one with the smaller `-<hash>`, so the choice does not depend on the
+    ///      order Cargo reported them in.
+    ///
+    /// Errors, listing the builds, when none of these singles one out (so a wrong build
+    /// is never linked silently).
     fn select_build<'a>(
         &self,
+        owner_deps: &OwnerDeps,
         sub: &Subcrate,
         name: &str,
         crate_name: &str,
@@ -897,6 +908,37 @@ impl Config {
             select_by_anchor(builds, anchors, |b| build_hash(&b.rlib, &b.rmeta)).copied()
         {
             return Ok(build);
+        }
+        // The other crates built more than once (one version each, so two versions of a
+        // crate in the graph do not count): their builds' `-<hash>`es.
+        let others: Vec<Vec<String>> = owner_deps
+            .versions
+            .iter()
+            .filter(|((other, _), _)| other != crate_name)
+            .map(|(_, krate)| {
+                krate
+                    .builds
+                    .iter()
+                    .filter_map(|b| build_hash(&b.rlib, &b.rmeta))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|hashes| hashes.len() > 1)
+            .collect();
+        let left = drop_conflicting(builds, anchors, &others, |b| {
+            b.rmeta.clone().or_else(|| b.rlib.clone())
+        });
+        if let [only] = left.as_slice() {
+            return Ok(**only);
+        }
+        if let Some(first) = left.first() {
+            if left.iter().all(|b| b.features == first.features) {
+                let smallest = left
+                    .iter()
+                    .min_by_key(|b| build_hash(&b.rlib, &b.rmeta))
+                    .copied()
+                    .unwrap_or(first);
+                return Ok(*smallest);
+            }
         }
         let listed: Vec<String> = builds
             .iter()
@@ -914,9 +956,9 @@ impl Config {
              — most often once for the target and once on the host, for a proc-macro or a build \
              script — and nothing else this subcrate links identifies which build it needs, so \
              the choice is ambiguous ({}). Also name a crate that itself depends on `{}` (for \
-             example one whose values you pass to it) so the right build can be matched, or \
-             arrange for `{}` to be built once (`resolver = \"1\"`, or the same features on both \
-             sides).",
+             example one whose values you pass to it), or one that shares a dependency with it, \
+             so the right build can be matched, or arrange for `{}` to be built once \
+             (`resolver = \"1\"`, or the same features on both sides).",
             sub.display_name(),
             name,
             crate_name,
@@ -5597,8 +5639,9 @@ struct OwnerDeps {
 /// different copy — fails to match (E0277, "multiple versions of crate `…`"). Which
 /// build that is cannot be told from the builds alone (same package, same version,
 /// same compiler), so it is chosen by what an *anchor* crate the subcrate also links
-/// was itself built against (see [`Config::select_build`]); the host build is never
-/// guessed at by recency or feature count.
+/// was itself built against, or by which copy of a shared dependency it was built
+/// against (see [`Config::select_build`]); the host build is never guessed at by
+/// recency or feature count.
 #[derive(Debug, Clone, Default)]
 struct OwnerCrate {
     /// Every build Cargo reported for this crate, in the order first seen. Builds
@@ -5613,8 +5656,9 @@ struct OwnerBuild {
     rlib: Option<PathBuf>,
     rmeta: Option<PathBuf>,
     /// The features this build was compiled with (empty from older Cargo, which does
-    /// not report them — there is then only ever one build). Used only to describe the
-    /// candidates when the choice is reported as ambiguous.
+    /// not report them — there is then only ever one build). Used to describe the
+    /// candidates when the choice is reported as ambiguous, and to tell when the builds
+    /// left are alike enough to take the one with the smaller `-<hash>`.
     features: Vec<String>,
 }
 
@@ -5890,17 +5934,13 @@ impl OwnerCrate {
 /// here by a guess (the old "feature superset wins", which silently linked the host
 /// build in issue #10, is gone).
 ///
-/// Builds with an *equal* feature set are folded into one. Two sub-cases:
-///
-///   * The *same* build reported twice — Cargo pipelines the rmeta ahead of the rlib, in
-///     two messages that share the `-<hash>`. Its files are filled in together.
-///   * Two *different* builds of one version with the same features (the host's and the
-///     target's copies in a cross build, say): same interface, so either is linkable, but
-///     to keep *which* file a subcrate links from being decided by the order Cargo happened
-///     to report the two messages in, the build with the smaller `-<hash>` is kept (issue
-///     #10 follow-up). This is only a deterministic tie-break among interchangeable builds,
-///     not a correctness choice; a genuine feature *difference* — the host/target split
-///     that matters — still makes a separate candidate the anchor resolves.
+/// Only the *same* build reported twice is folded into one: Cargo pipelines the rmeta
+/// ahead of the rlib, in two messages that share the `-<hash>`, and its files are filled
+/// in together. Two *different* builds with the same features stay apart: the host's and
+/// the target's copies can each be built against a different copy of a dependency (the
+/// host's `serde_json` against the host's `serde_core`), so they are not interchangeable,
+/// and [`Config::select_build`] picks between them by what they link. (0.4.0 folded them
+/// and kept the smaller `-<hash>`, which could be the host's.)
 fn merge_build(
     slot: &mut OwnerCrate,
     rlib: Option<PathBuf>,
@@ -5912,25 +5952,17 @@ fn merge_build(
         if build.features.as_slice() != features {
             continue;
         }
-        match (build_hash(&build.rlib, &build.rmeta), &incoming_hash) {
-            // A different, interchangeable build (equal features, different hash): keep the
-            // smaller hash, so the choice does not depend on Cargo's report order. When the
-            // incoming build wins, its files replace the slot's wholesale — the ones there
-            // belong to the other build; the winner's second message fills in whatever is
-            // still `None`, and `prefer_hashed_rlib` repoints the rlib to its rmeta's
-            // sibling afterwards.
-            (Some(existing), Some(incoming)) if &existing != incoming => {
-                if incoming < &existing {
-                    build.rlib = rlib;
-                    build.rmeta = rmeta;
-                }
-            }
-            // The same build (same hash), or one whose files carry no hash: fold together.
-            _ => {
-                build.rlib = build.rlib.take().or(rlib);
-                build.rmeta = build.rmeta.take().or(rmeta);
+        if let (Some(existing), Some(incoming)) =
+            (build_hash(&build.rlib, &build.rmeta), &incoming_hash)
+        {
+            // A different build with the same features: kept as its own candidate.
+            if &existing != incoming {
+                continue;
             }
         }
+        // The same build (same hash), or one whose files carry no hash: fold together.
+        build.rlib = build.rlib.take().or(rlib);
+        build.rmeta = build.rmeta.take().or(rmeta);
         return;
     }
     slot.builds.push(OwnerBuild {
@@ -6005,6 +6037,72 @@ where
         None => Some(first),
         Some(_) => None,
     }
+}
+
+/// The builds among `builds` that link the same copy as every anchor of each crate they
+/// share with it. `others` lists, for each other crate built more than once, the
+/// `-<hash>`es of its builds; `file_of` gives a build's metadata file (its `.rmeta`, else
+/// its `.rlib`). A build *conflicts* with an anchor when, for one such crate, each
+/// records linking a build of it but not the same one: the subcrate would then see two
+/// copies of that crate, and a type from one would not match the other (E0277,
+/// "multiple different versions of crate"). That is what tells the target's
+/// `serde_json` from the host's when the anchor is a crate built against the target's
+/// `serde_core` but not depending on `serde_json`.
+///
+/// A file that cannot be read records nothing, so it conflicts with nothing. Returns
+/// every build when there is nothing to compare.
+fn drop_conflicting<'a, T, F>(
+    builds: &'a [T],
+    anchors: &[PathBuf],
+    others: &[Vec<String>],
+    file_of: F,
+) -> Vec<&'a T>
+where
+    F: Fn(&T) -> Option<PathBuf>,
+{
+    if anchors.is_empty() || others.is_empty() {
+        return builds.iter().collect();
+    }
+    let anchors: Vec<Vec<BTreeSet<&str>>> = anchors
+        .iter()
+        .map(|anchor| recorded_builds(anchor, others))
+        .collect();
+    builds
+        .iter()
+        .filter(|build| {
+            let own = match file_of(build) {
+                Some(file) => recorded_builds(&file, others),
+                None => return true,
+            };
+            anchors.iter().all(|anchor| {
+                anchor
+                    .iter()
+                    .zip(&own)
+                    .all(|(a, b)| a.is_empty() || b.is_empty() || !a.is_disjoint(b))
+            })
+        })
+        .collect()
+}
+
+/// For each crate in `others` (the `-<hash>`es of its builds), the ones `path`'s bytes
+/// contain: the builds of that crate it records linking. The file is read once.
+fn recorded_builds<'a>(path: &Path, others: &'a [Vec<String>]) -> Vec<BTreeSet<&'a str>> {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    others
+        .iter()
+        .map(|hashes| {
+            hashes
+                .iter()
+                .filter(|hash| {
+                    !hash.is_empty()
+                        && bytes
+                            .windows(hash.len())
+                            .any(|window| window == hash.as_bytes())
+                })
+                .map(String::as_str)
+                .collect()
+        })
+        .collect()
 }
 
 /// The version in a Cargo package id: `name version (source)` for older Cargo,
@@ -9572,11 +9670,11 @@ name = \"last\"
     }
 
     #[test]
-    fn interchangeable_builds_collapse_to_the_smaller_hash_whatever_the_order() {
-        // Two builds of one version with the *same* features but different hashes (a cross
-        // build's host and target copies, say): they fold into a single candidate, and the
-        // one kept is the smaller `-<hash>` — `aa` here — whichever order Cargo reports them,
-        // so the linked file does not depend on report order.
+    fn builds_with_the_same_features_stay_apart_and_the_smaller_hash_is_linked() {
+        // Two builds of one version with the *same* features but different hashes (the
+        // host's and the target's copies, say): each may link a different copy of a
+        // dependency, so both stay candidates. With nothing to tell them apart, the
+        // smaller `-<hash>` — `aa` here — is linked, whichever order Cargo reports them.
         let key = ("syn".to_string(), "2.0.0".to_string());
         for stdout in [
             format!(
@@ -9591,16 +9689,19 @@ name = \"last\"
             ),
         ] {
             let deps = parse_artifacts(&stdout);
-            let syn = &deps.versions[&key];
-            assert_eq!(syn.builds.len(), 1, "interchangeable builds fold into one");
+            assert_eq!(deps.versions[&key].builds.len(), 2, "both builds are kept");
+            let mut config = config();
+            config.owner_deps = deps;
+            let dep = config
+                .external_dep(&top("a", vec![]), "syn", "syn", &[])
+                .unwrap();
             assert_eq!(
-                syn.rlib(),
-                Some(Path::new("/t/debug/deps/libsyn-aa.rlib")),
-                "the smaller hash is kept"
-            );
-            assert_eq!(
-                syn.rmeta(),
-                Some(Path::new("/t/debug/deps/libsyn-aa.rmeta"))
+                dep.paths,
+                [
+                    PathBuf::from("/t/debug/deps/libsyn-aa.rlib"),
+                    PathBuf::from("/t/debug/deps/libsyn-aa.rmeta")
+                ],
+                "the smaller hash is linked"
             );
         }
     }
@@ -9693,6 +9794,87 @@ name = \"last\"
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();
+        assert!(err.contains("more than once"), "{}", err);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_ambiguous_external_is_linked_by_the_copy_of_a_dependency_it_shares_with_an_anchor() {
+        // As with `serde_json` in a UI suite: `dep` is built twice, the host's copy
+        // (`a1a1`) against the host's `core` (`c1c1`) and the target's (`b2b2`) against the
+        // target's (`c2c2`). `leaf`, built once, does not depend on `dep` but was built
+        // against the target's `core`, so it pins `dep` to `b2b2`.
+        let dir = std::env::temp_dir().join(format!("subcrate-shared-dep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let leaf_rmeta = dir.join("libleaf-h.rmeta");
+        std::fs::write(&leaf_rmeta, b"\0\0link core-c2c2 here\0").unwrap();
+        std::fs::write(dir.join("libdep-a1a1.rmeta"), b"\0core-c1c1\0").unwrap();
+        std::fs::write(dir.join("libdep-b2b2.rmeta"), b"\0core-c2c2\0").unwrap();
+        let build = |name: &str, hash: &str, features: &[&str]| OwnerBuild {
+            rlib: Some(dir.join(format!("lib{}-{}.rlib", name, hash))),
+            rmeta: Some(dir.join(format!("lib{}-{}.rmeta", name, hash))),
+            features: features.iter().map(|f| f.to_string()).collect(),
+        };
+        let dep_builds = |features: &[&str]| OwnerCrate {
+            builds: vec![build("dep", "a1a1", features), build("dep", "b2b2", &[])],
+        };
+        let mut owner = OwnerDeps::default();
+        owner.crates.insert(
+            "leaf".to_string(),
+            OwnerCrate::single(Some(dir.join("libleaf.rlib")), Some(leaf_rmeta)),
+        );
+        owner.versions.insert(
+            ("core".to_string(), "1.0.0".to_string()),
+            OwnerCrate {
+                builds: vec![build("core", "c1c1", &["std"]), build("core", "c2c2", &[])],
+            },
+        );
+        let link = |name: &str| Link {
+            alias: name.to_string(),
+            target: LinkTarget::External(name.to_string()),
+        };
+        let both = [link("leaf"), link("dep")];
+        let dep_path = |config: &Config, links: &[Link]| {
+            config
+                .extern_deps(&[top("a", vec![])], 0, links, Path::new("out"), &[true])
+                .map(|deps| {
+                    let dep = deps.iter().find(|d| d.internal == "dep").unwrap();
+                    dep.paths[0]
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .map_err(|e| e.to_string())
+        };
+
+        // With different features (as without a workaround) and with the same ones (as
+        // when both sides are given the same features), `leaf` picks the target's copy.
+        // With the same features, 0.4.0 kept the smaller hash, here the host's `a1a1`.
+        for features in [&["host"][..], &[][..]] {
+            let mut config = config();
+            config.owner_deps = owner.clone();
+            config
+                .owner_deps
+                .crates
+                .insert("dep".to_string(), dep_builds(features));
+            assert_eq!(dep_path(&config, &both).unwrap(), "libdep-b2b2.rlib");
+        }
+
+        // Without `leaf`, different features are ambiguous, and reported.
+        let mut config = config();
+        config.owner_deps = owner.clone();
+        config
+            .owner_deps
+            .crates
+            .insert("dep".to_string(), dep_builds(&["host"]));
+        let err = dep_path(&config, &[link("dep")]).unwrap_err();
+        assert!(err.contains("more than once"), "{}", err);
+
+        // A `leaf` built against neither `core` pins nothing.
+        std::fs::write(dir.join("libleaf-h.rmeta"), b"\0nothing\0").unwrap();
+        let err = dep_path(&config, &both).unwrap_err();
         assert!(err.contains("more than once"), "{}", err);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -9842,8 +10024,9 @@ name = \"last\"
             assert_eq!(dep.paths[0], Path::new(rlib));
         };
 
-        // No version asked for: by name alone the versions collapse (their features
-        // match), so the build with the smaller `-<hash>` leads, whatever the report order.
+        // No version asked for: by name alone there are two builds with the same features
+        // and no anchor, so the one with the smaller `-<hash>` is linked, whatever the
+        // report order.
         expect(&config, "dup", "/t/debug/deps/libdup-1.rlib");
 
         // A version asked for, by the name as it is, and by a rename of the crate: the
